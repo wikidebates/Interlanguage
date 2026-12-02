@@ -1,0 +1,50 @@
+{
+	"name": "Notify Farm deployment coordinator",
+	"on": {
+		"workflow_run": {
+			"workflows": [
+				"Interlanguage PHP 8.4"
+			],
+			"types": [
+				"requested",
+				"completed"
+			]
+		},
+		"push": {
+			"branches": [
+				"main"
+			]
+		},
+		"workflow_dispatch": {}
+	},
+	"permissions": {},
+	"jobs": {
+		"notify": {
+			"if": "github.repository == 'wikidebates/Interlanguage' && github.ref == 'refs/heads/main' && (vars.DEPLOYMENT_MODE == 'pilot' || vars.DEPLOYMENT_MODE == 'active') && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository))",
+			"runs-on": "ubuntu-24.04",
+			"timeout-minutes": 5,
+			"environment": "deployment-coordinator",
+			"steps": [
+				{
+					"name": "Create a Farm-only notification token",
+					"id": "farm",
+					"uses": "actions/create-github-app-token@v3.4.0",
+					"with": {
+						"client-id": "${{ vars.DEPLOYMENT_APP_CLIENT_ID }}",
+						"private-key": "${{ secrets.DEPLOYMENT_APP_PRIVATE_KEY }}",
+						"owner": "wikidebates",
+						"repositories": "wikidebates-mediawiki-farm",
+						"permission-contents": "write"
+					}
+				},
+				{
+					"name": "Notify the trusted central coordinator",
+					"env": {
+						"GH_TOKEN": "${{ steps.farm.outputs.token }}"
+					},
+					"run": "gh api --method POST repos/wikidebates/wikidebates-mediawiki-farm/dispatches -f event_type=wikidebates-component-changed"
+				}
+			]
+		}
+	}
+}
