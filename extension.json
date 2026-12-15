@@ -8,7 +8,6 @@
 	"url": "https://www.mediawiki.org/wiki/Extension:Interlanguage",
 	"type": "parserhook",
 	"manifest_version": 2,
-
 	"AutoloadClasses": {
 		"InterlanguageCentralExtension": "InterlanguageCentralExtension.php",
 		"InterlanguageCentralExtensionPurgeJob": "InterlanguageCentralExtensionPurgeJob.php",
@@ -16,29 +15,39 @@
 		"InterlanguageNativeWitnessStore": "InterlanguageNativeWitnessStore.php",
 		"InterlanguageDirectPairObservation": "InterlanguageDirectPairObservation.php",
 		"InterlanguageAuthenticatedPairObservation": "InterlanguageAuthenticatedPairObservation.php",
-		"InterlanguagePrivatePairTransport": "InterlanguagePrivatePairTransport.php"
+		"InterlanguagePrivatePairTransport": "InterlanguagePrivatePairTransport.php",
+		"InterlanguageNativeWitnessProducer": "InterlanguageNativeWitnessProducer.php"
 	},
-
 	"Hooks": {
 		"ParserFirstCallInit": "InterlanguageCentralExtension::onParserFirstCallInit",
-		"LinksUpdate": "InterlanguageCentralExtension::onLinksUpdate",
-		"LinksUpdateComplete": "InterlanguageCentralExtension::onLinksUpdateComplete",
+		"LinksUpdate": [
+			"InterlanguageNativeWitnessProducer::onLinksUpdate",
+			"InterlanguageCentralExtension::onLinksUpdate"
+		],
+		"LinksUpdateComplete": [
+			"InterlanguageNativeWitnessProducer::onLinksUpdateComplete",
+			"InterlanguageCentralExtension::onLinksUpdateComplete"
+		],
 		"PageMoveComplete": "InterlanguageCentralExtension::onPageMoveComplete",
-		"LanguageLinks": "InterlanguageCentralExtension::onLanguageLinks"
+		"LanguageLinks": "InterlanguageCentralExtension::onLanguageLinks",
+		"RevisionDataUpdates": "InterlanguageNativeWitnessProducer::onRevisionDataUpdates"
 	},
-
 	"MessagesDirs": {
 		"InterlanguageCentral": [
 			"i18n/central"
 		]
 	},
-
 	"ExtensionMessagesFiles": {
 		"InterlanguageMagic": "Interlanguage.i18n.magic.php",
 		"InterlanguageCentralMagic": "InterlanguageCentral.i18n.magic.php"
 	},
-
 	"JobClasses": {
 		"purgeDependentWikis": "InterlanguageCentralExtensionPurgeJob"
+	},
+	"config": {
+		"InterlanguageNativeWitnessWriterWiki": {
+			"value": false,
+			"description": "Disabled by default. Exact central wiki ID only; requires reviewed private register schema, grants, producer and configuration boundary. Never enables cache replay."
+		}
 	}
 }
