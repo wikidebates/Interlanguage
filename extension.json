@@ -11,7 +11,12 @@
 
 	"AutoloadClasses": {
 		"InterlanguageCentralExtension": "InterlanguageCentralExtension.php",
-		"InterlanguageCentralExtensionPurgeJob": "InterlanguageCentralExtensionPurgeJob.php"
+		"InterlanguageCentralExtensionPurgeJob": "InterlanguageCentralExtensionPurgeJob.php",
+		"InterlanguageNativeMappingWitness": "InterlanguageNativeMappingWitness.php",
+		"InterlanguageNativeWitnessStore": "InterlanguageNativeWitnessStore.php",
+		"InterlanguageDirectPairObservation": "InterlanguageDirectPairObservation.php",
+		"InterlanguageAuthenticatedPairObservation": "InterlanguageAuthenticatedPairObservation.php",
+		"InterlanguagePrivatePairTransport": "InterlanguagePrivatePairTransport.php"
 	},
 
 	"Hooks": {
