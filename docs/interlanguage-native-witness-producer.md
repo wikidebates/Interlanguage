@@ -3,7 +3,8 @@
 The optional producer is wired to the native 1.43 RevisionDataUpdates,
 LinksUpdate and LinksUpdateComplete callbacks. It binds the actual already
 materialized ParserOutput to the matching update object, rechecks the
-original witness before native writes, and consumes each candidate and
+original witness before native writes and again at native completion, and
+consumes each candidate and
 completion token once. An unwitnessed or deletion update advances the
 pending generation as well. A failed begin is not swallowed. A failed
 completion leaves the row unreadable. No rendering, registration write or

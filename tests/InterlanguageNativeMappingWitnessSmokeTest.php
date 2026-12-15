@@ -496,6 +496,18 @@ namespace {
 	$output->historicalSources = [];
 	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
 	$producer::onLinksUpdate( $update );
+	$output->historicalSources = [ [ 'pageid' => 6, 'revision' => 10, 'namespace' => 0, 'title' => 'Late' ] ];
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Mutation after begin cannot complete' );
+	$output->historicalSources = [];
+	$rendered->materialized = null;
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Missing materialized output leaves pending' );
+	$rendered->materialized = $output;
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
 	$producer::onLinksUpdateComplete( $update, null );
 	checkNativeWitness( $store::readObserved( 4 ) !== null, 'Restore native witness' );
 	$producer::onLinksUpdate( $update );

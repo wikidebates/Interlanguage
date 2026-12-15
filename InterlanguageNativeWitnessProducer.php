@@ -51,7 +51,13 @@ final class InterlanguageNativeWitnessProducer {
 		$update = $matches[0];
 		// In the native caller this returns the existing materialized object;
 		// the capture also refuses a different object or contradictory revision.
-		$materialized = $rendered->getRevisionParserOutput( [ 'generate-html' => false ] );
+		try {
+			$materialized = $rendered->getRevisionParserOutput( [ 'generate-html' => false ] );
+		} catch ( Throwable $error ) {
+			// No original output evidence; the native update must still
+			// invalidate its previous generation before writing.
+			return true;
+		}
 		$witness = InterlanguageNativeMappingWitness::capture( $title, $rendered, $materialized, $updates );
 		if ( $witness !== null ) {
 			self::$candidates[$update] = [ 'title' => clone $title, 'rendered' => $rendered,
@@ -80,25 +86,27 @@ final class InterlanguageNativeWitnessProducer {
 		if ( !is_int( $id ) || $id <= 0 ) {
 			throw new RuntimeException( 'Native witness update has no page identity' );
 		}
-		$witness = null;
-		if ( $candidate !== null && !$update instanceof LinksDeletionUpdate &&
-			$update->getTitle()->getNamespace() === NS_MAIN &&
-			$update->getParserOutput() === $candidate['output'] &&
-			$update->getParserOutput() instanceof ParserOutput ) {
-			// A later hook or the deferred path may have changed the object.
-			// Recheck the exact original witness without invoking the renderer.
-			$current = InterlanguageNativeMappingWitness::capture(
-				$candidate['title'], $candidate['rendered'], $candidate['output'], [ $update ]
-			);
-			if ( $current !== null && $current === $candidate['witness'] && $current['pageid'] === $id ) {
-				$witness = $current;
-			}
-		}
+		$witness = $candidate === null ? null : self::sameWitness( $update, $candidate, $id );
 		$generation = InterlanguageNativeWitnessStore::begin( $id, $witness );
 		if ( $witness !== null ) {
-			self::$pending[$update] = [ 'pageid' => $id, 'generation' => $generation ];
+			self::$pending[$update] = [ 'pageid' => $id, 'generation' => $generation, 'candidate' => $candidate ];
 		}
 		return true;
+	}
+
+	private static function sameWitness( LinksUpdate $update, array $candidate, int $id ): ?array {
+		if ( $update instanceof LinksDeletionUpdate || $update->getTitle()->getNamespace() !== NS_MAIN ||
+			$update->getParserOutput() !== $candidate['output'] ||
+			!$update->getParserOutput() instanceof ParserOutput ) {
+			return null;
+		}
+		// A later hook or the deferred path may have changed the object.
+		// Recheck the exact original witness without invoking the renderer.
+		$current = InterlanguageNativeMappingWitness::capture(
+			$candidate['title'], $candidate['rendered'], $candidate['output'], [ $update ]
+		);
+		return $current !== null && $current === $candidate['witness'] &&
+			$current['pageid'] === $id ? $current : null;
 	}
 
 	/** Native AutoCommitUpdate invokes this after the link update committed. */
@@ -108,7 +116,8 @@ final class InterlanguageNativeWitnessProducer {
 			return true;
 		}
 		unset( self::$pending[$update] );
-		if ( self::enabled() ) {
+		if ( self::enabled() && self::sameWitness( $update, $record['candidate'], $record['pageid'] ) !== null ) {
+			// A later native handler may have changed the output after begin.
 			// Failure deliberately leaves an unreadable pending generation.
 			InterlanguageNativeWitnessStore::complete( $record['pageid'], $record['generation'] );
 		}
