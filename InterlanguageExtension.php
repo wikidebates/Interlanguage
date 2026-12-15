@@ -227,7 +227,7 @@ class InterlanguageExtension {
 		foreach ( $a as $value ) {
 			if ( $value['lang'] === $foreignLang ) {
 				$foreignTitle = $value['*'];
-			} elseif ( $value['lang'] === $language ){
+			} elseif ( $value['lang'] === $language ) {
 				continue;
 			}
 			$wikirougeLanglinks[] = $value;
@@ -283,8 +283,14 @@ class InterlanguageExtension {
 				return [ 'state' => $selection['state'] ];
 			}
 			$links = $this->readLinksFromCentralDB( $centralDb, $row->page_id );
+			$existing = $this->findLanguageTarget( $links, $wgLanguageCode );
+			// A mapping can change between the reverse lookup and the group
+			// read. Detect an observed contradiction without retrying or
+			// treating an otherwise matching observation as a snapshot.
+			if ( $selection['state'] !== 'same-title' && $existing !== $row->target ) {
+				return [ 'state' => 'changed-selection' ];
+			}
 			if ( $selection['state'] === 'same-title' ) {
-				$existing = $this->findLanguageTarget( $links, $wgLanguageCode );
 				if ( $existing === null ) {
 					return [ 'state' => 'same-title-unregistered' ];
 				}

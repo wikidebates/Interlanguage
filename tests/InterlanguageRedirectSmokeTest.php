@@ -291,6 +291,8 @@ namespace {
 	$central->native['Target'] = $central->pages['0:French_supplemental'];
 	$state( 'ambiguous-native' );
 	$central->native = [];
+	$state( 'changed-selection' );
+	$inspector->effective[102] = [ [ 'lang' => 'en', '*' => 'Target' ] ];
 	$actual = $observe();
 	verifyRedirect( $actual['state'] === 'supplemental' && $actual['central']['pageid'] === 102,
 		'Unshadowed supplemental mapping when native absent' );
