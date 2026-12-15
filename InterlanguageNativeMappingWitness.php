@@ -3,6 +3,7 @@
 use MediaWiki\Deferred\LinksUpdate\LinksDeletionUpdate;
 use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Extension\Wikidebates\Reading\FileTransclusionWitness;
 use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Revision\RenderedRevision;
@@ -22,7 +23,7 @@ use Wikimedia\Rdbms\ILoadBalancer;
  * first page view to reconstruct missing evidence.
  */
 final class InterlanguageNativeMappingWitness {
-	private const VERSION = 1;
+	private const VERSION = 2;
 	private const MAX_LINKS = 128;
 
 	/**
@@ -123,7 +124,15 @@ final class InterlanguageNativeMappingWitness {
 				return null;
 			}
 			$digest = self::digest( $materialized->getLanguageLinks() );
-			if ( $digest === null ) {
+			// Wikidebates owns the historical source contract, including
+			// its vetoes for unsupported dynamic sources and media. Do
+			// not reconstruct a missing manifest from a later parse, or
+			// invent an empty manifest when the optional Core is absent.
+			if ( $digest === null || !class_exists( FileTransclusionWitness::class ) ) {
+				return null;
+			}
+			$sources = FileTransclusionWitness::capture( $materialized );
+			if ( !FileTransclusionWitness::valid( $sources ) ) {
 				return null;
 			}
 			return [
@@ -132,6 +141,7 @@ final class InterlanguageNativeMappingWitness {
 				'namespace' => $title->getNamespace(), 'title' => $title->getDBkey(),
 				'cache_revision' => $cacheRev, 'render_id' => $renderId,
 				'native_sha256' => $digest,
+				'sources' => $sources,
 			];
 		} catch ( \Throwable $error ) {
 			return null;
@@ -140,7 +150,7 @@ final class InterlanguageNativeMappingWitness {
 
 	/** Internal structural validation; does not establish provenance or visibility. */
 	public static function isValidForWiki( array $witness, string $wiki ): bool {
-		return count( $witness ) === 9 &&
+		return count( $witness ) === 10 &&
 			( $witness['version'] ?? null ) === self::VERSION &&
 			( $witness['wiki'] ?? null ) === $wiki && $wiki !== '' &&
 			is_int( $witness['pageid'] ?? null ) && $witness['pageid'] > 0 &&
@@ -155,7 +165,9 @@ final class InterlanguageNativeMappingWitness {
 				$witness['render_id'] !== '' && strlen( $witness['render_id'] ) <= 128 &&
 				!preg_match( '/[\x00-\x1f\x7f]/', $witness['render_id'] ) ) ) &&
 			is_string( $witness['native_sha256'] ?? null ) &&
-			preg_match( '/\A[a-f0-9]{64}\z/D', $witness['native_sha256'] ) === 1;
+			preg_match( '/\A[a-f0-9]{64}\z/D', $witness['native_sha256'] ) === 1 &&
+			array_key_exists( 'sources', $witness ) && class_exists( FileTransclusionWitness::class ) &&
+			FileTransclusionWitness::valid( $witness['sources'] );
 	}
 
 	/**
@@ -183,10 +195,11 @@ final class InterlanguageNativeMappingWitness {
 	 * producer even if langlinks still matches its digest, and refuse
 	 * native/supplemental mixtures in this first narrowly scoped predicate.
 	 *
-	 * This only compares the root revision and native row set around the
-	 * local anonymous permission check. It is not proof of transclusion
-	 * visibility, target-wiki rights, authenticated storage or a mutation
-	 * fence. A transaction snapshot alone cannot establish atomicity.
+	 * Check the original historical manifest with Core's existing local
+	 * visibility predicate, between the root/native-row observations.
+	 * This is not exhaustive producer coverage, target-wiki rights,
+	 * authenticated storage or a mutation fence. Independent statements
+	 * cannot establish atomicity with permission or source mutations.
 	 */
 	public static function observesCurrentNativeRows( array $witness ): bool {
 		try {
@@ -206,6 +219,12 @@ final class InterlanguageNativeMappingWitness {
 			if ( $before === null || !$services->getPermissionManager()->userCan(
 				'read', $services->getUserFactory()->newAnonymous(), $title, PermissionManager::RIGOR_SECURE
 			) ) {
+				return false;
+			}
+			// The witness is private and source-local; never issue this
+			// permission check from the dependent wiki or parse a fresh
+			// version to infer the original transclusion identities.
+			if ( !FileTransclusionWitness::stillPublic( $witness['sources'] ) ) {
 				return false;
 			}
 			// Recheck the connection contract after executing permission hooks.

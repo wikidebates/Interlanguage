@@ -25,11 +25,46 @@ namespace MediaWiki\Parser {
 		public ?int $rev = null;
 		public ?string $render = null;
 		public bool $cacheable = true;
+		public ?array $historicalSources = [];
 		public function __construct( public array $links ) {}
 		public function getCacheRevisionId(): ?int { return $this->rev; }
 		public function getRenderId(): ?string { return $this->render; }
 		public function isCacheable(): bool { return $this->cacheable; }
 		public function getLanguageLinks(): array { return $this->links; }
+	}
+}
+// Isolate the consumer contract. Real source extraction and permission
+// checks are exercised against the pinned Core in Farm's native fixture.
+namespace MediaWiki\Extension\Wikidebates\Reading {
+	class FileTransclusionWitness {
+		public static int $captures = 0;
+		public static bool $public = true;
+		public static ?array $observed = null;
+		public static function capture( \MediaWiki\Parser\ParserOutput $output ): ?array {
+			self::$captures++;
+			return $output->historicalSources;
+		}
+		public static function valid( $sources ): bool {
+			if ( !is_array( $sources ) || !array_is_list( $sources ) ) {
+				return false;
+			}
+			$previous = 0;
+			foreach ( $sources as $source ) {
+				if ( !is_array( $source ) || count( $source ) !== 4 ||
+					!is_int( $source['pageid'] ?? null ) || $source['pageid'] < 1 ||
+					!is_int( $source['revision'] ?? null ) || $source['revision'] <= $previous ||
+					!is_int( $source['namespace'] ?? null ) || $source['namespace'] < 0 ||
+					!is_string( $source['title'] ?? null ) || $source['title'] === '' ) {
+					return false;
+				}
+				$previous = $source['revision'];
+			}
+			return true;
+		}
+		public static function stillPublic( $sources ): bool {
+			self::$observed = $sources;
+			return self::$public && self::valid( $sources );
+		}
 	}
 }
 namespace MediaWiki\Revision {
@@ -202,6 +237,7 @@ namespace {
 	use MediaWiki\Deferred\LinksUpdate\LinksDeletionUpdate;
 	use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
 	use MediaWiki\MediaWikiServices;
+	use MediaWiki\Extension\Wikidebates\Reading\FileTransclusionWitness;
 	use MediaWiki\Parser\ParserOutput;
 	use MediaWiki\Revision\RenderedRevision;
 	use MediaWiki\Revision\RevisionRecord;
@@ -407,4 +443,39 @@ namespace {
 	checkNativeWitness( $store::complete( 4, $last ) && $store::readObserved( 4 ) === $witness,
 		'Autocommit observation and conditional completion' );
 	echo "INTERLANGUAGE_NATIVE_WITNESS_AUTOCOMMIT=PASS\n";
+
+	// Original historical dependencies are required even when the
+	// original root revision and native link rows are unchanged.
+	$legacy = $witness;
+	$legacy['version'] = 1;
+	unset( $legacy['sources'] );
+	checkNativeWitness( !$observe( $legacy ), 'Legacy witness has no original source manifest' );
+	$token = $store::begin( 4, $legacy );
+	checkNativeWitness( !$store::complete( 4, $token ), 'Legacy register candidate cannot publish' );
+	$output->historicalSources = null;
+	checkNativeWitness( $capture() === null, 'Core refuses unsupported source boundary' );
+	$output->historicalSources = [ [ 'revision' => 11 ] ];
+	checkNativeWitness( $capture() === null, 'Malformed original source manifest refused' );
+	$sources = [ [ 'pageid' => 9, 'revision' => 11, 'namespace' => 10, 'title' => 'Original' ] ];
+	$output->historicalSources = $sources;
+	$historical = $capture();
+	checkNativeWitness( $historical !== null && $historical['version'] === 2 &&
+		$historical['sources'] === $sources, 'Exact Core manifest bound to original producer' );
+	$output->historicalSources = [ [ 'pageid' => 9, 'revision' => 12, 'namespace' => 10, 'title' => 'Original' ] ];
+	$captures = FileTransclusionWitness::$captures;
+	checkNativeWitness( $observe( $historical ) && FileTransclusionWitness::$observed === $sources,
+		'Observe original sources instead of reconstructing current ones' );
+	$token = $store::begin( 4, $historical );
+	FileTransclusionWitness::$public = false;
+	checkNativeWitness( !$observe( $historical ) && !$store::complete( 4, $token ) &&
+		$store::readObserved( 4 ) === null, 'Revoked original source refuses completion and read' );
+	FileTransclusionWitness::$public = true;
+	checkNativeWitness( $store::complete( 4, $token ) && $store::readObserved( 4 ) === $historical,
+		'Original source public observation restored' );
+	FileTransclusionWitness::$public = false;
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Committed register cannot bypass source revocation' );
+	FileTransclusionWitness::$public = true;
+	checkNativeWitness( FileTransclusionWitness::$captures === $captures &&
+		FileTransclusionWitness::$observed === $sources, 'Read path never recaptures source manifest' );
+	echo "INTERLANGUAGE_NATIVE_HISTORICAL_SOURCES=PASS\n";
 }
