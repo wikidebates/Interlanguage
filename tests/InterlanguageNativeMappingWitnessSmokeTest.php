@@ -67,9 +67,10 @@ namespace MediaWiki\Deferred\LinksUpdate {
 	class LinksDeletionUpdate extends LinksUpdate {}
 }
 namespace Wikimedia\Rdbms {
-	interface IDatabase {}
+	interface IDatabase { public const DBO_TRX = 1; }
 	class ILoadBalancer {
 		public const DB_PRIMARY = -1;
+		public const CONN_TRX_AUTOCOMMIT = 1;
 	}
 }
 namespace MediaWiki\Permissions {
@@ -92,6 +93,9 @@ namespace MediaWiki {
 	class NativeWitnessDB implements \Wikimedia\Rdbms\IDatabase {
 		public string $domain = 'centralWiki';
 		public int $role = -1;
+		public string $type = 'mysql';
+		public int $transaction = 0;
+		public bool $implicitTransaction = false;
 		public int $revision = 7;
 		public int $visibility = 0;
 		public int $redirect = 0;
@@ -104,6 +108,14 @@ namespace MediaWiki {
 		private int $affected = 0;
 		public function getDomainID(): string { return $this->domain; }
 		public function getReferenceRole(): int { return $this->role; }
+		public function getType(): string { return $this->type; }
+		public function trxLevel(): int { return $this->transaction; }
+		public function getFlag( $flag ): bool {
+			if ( $flag !== \Wikimedia\Rdbms\IDatabase::DBO_TRX ) {
+				throw new \LogicException( 'Wrong connection flag' );
+			}
+			return $this->implicitTransaction;
+		}
 		public function upsert( $table, $rows, $unique, $set, $caller ): void {
 			if ( $this->fail || $table !== 'interlanguage_native_witness' || $unique !== [ 'inw_page' ] ||
 				count( $rows ) !== 1 || $rows[0] !== [ 'inw_page' => $rows[0]['inw_page'] ] + $set ) {
@@ -158,6 +170,9 @@ namespace MediaWiki {
 	class MediaWikiServices {
 		public static ?self $instance = null;
 		public NativeWitnessDB $db;
+		public int $writerRequests = 0;
+		public int $observationRequests = 0;
+		public ?NativeWitnessDB $writer = null;
 		public \MediaWiki\Permissions\PermissionManager $permissions;
 		public function __construct() {
 			$this->db = new NativeWitnessDB();
@@ -165,7 +180,19 @@ namespace MediaWiki {
 		}
 		public static function getInstance(): self { return self::$instance ??= new self(); }
 		public function getConnectionProvider(): self { return $this; }
-		public function getPrimaryDatabase(): NativeWitnessDB { return $this->db; }
+		public function getPrimaryDatabase(): NativeWitnessDB {
+			$this->writerRequests++;
+			return $this->writer ?? $this->db;
+		}
+		public function getDBLoadBalancer(): self { return $this; }
+		public function getConnection( $role, $groups, $wiki, $flags ): NativeWitnessDB {
+			if ( $role !== \Wikimedia\Rdbms\ILoadBalancer::DB_PRIMARY || $groups !== [] ||
+				$wiki !== false || $flags !== \Wikimedia\Rdbms\ILoadBalancer::CONN_TRX_AUTOCOMMIT ) {
+				throw new \LogicException( 'Observation did not request independent primary autocommit' );
+			}
+			$this->observationRequests++;
+			return $this->db;
+		}
 		public function getPermissionManager() { return $this->permissions; }
 		public function getUserFactory(): self { return $this; }
 		public function newAnonymous(): string { return 'anonymous'; }
@@ -343,4 +370,41 @@ namespace {
 	checkNativeWitness( $threw, 'Failed invalidation must propagate to writer' );
 	$db->fail = false;
 	echo "INTERLANGUAGE_NATIVE_WITNESS_REGISTER=PASS\n";
+
+	// Deliberately give the ordinary writer a separate stale snapshot.
+	// No observation, including completion, may consult it or commit it.
+	$services->writer = clone $db;
+	$services->writer->revision = 6;
+	$services->writer->transaction = 1;
+	$services->writer->implicitTransaction = true;
+	$writerRequests = $services->writerRequests;
+	$pending = $store::begin( 4, $witness );
+	checkNativeWitness( $services->writerRequests === $writerRequests + 1,
+		'Begin uses the caller writer connection' );
+	checkNativeWitness( $store::readObserved( 4 ) === null && !$store::complete( 4, $pending ),
+		'Uncommitted writer register is not visible on observation connection' );
+	$writerRequests = $services->writerRequests;
+	checkNativeWitness( $observe(), 'Fresh source observation independent of stale writer' );
+	$db->revision = 8;
+	checkNativeWitness( !$observe(), 'Fresh connection sees changed revision' );
+	$db->revision = 7;
+	foreach ( [ 'transaction' => 1, 'implicitTransaction' => true, 'type' => 'sqlite' ] as $field => $value ) {
+		$previous = $db->$field;
+		$db->$field = $value;
+		checkNativeWitness( !$observe() && $store::readObserved( 4 ) === null &&
+			!$store::complete( 4, $pending ), 'Unsupported observation connection refuses' );
+		$db->$field = $previous;
+	}
+	checkNativeWitness( $services->writerRequests === $writerRequests &&
+		$services->writer->transaction === 1 && $services->writer->implicitTransaction,
+		'Observation never touches or commits writer transaction' );
+	$services->writer = null;
+	$last = $store::begin( 4, $witness );
+	$permissions->during = static function () use ( $db ) { $db->implicitTransaction = true; };
+	checkNativeWitness( !$store::complete( 4, $last ), 'Permission hook changed observation connection mode' );
+	$permissions->during = null;
+	$db->implicitTransaction = false;
+	checkNativeWitness( $store::complete( 4, $last ) && $store::readObserved( 4 ) === $witness,
+		'Autocommit observation and conditional completion' );
+	echo "INTERLANGUAGE_NATIVE_WITNESS_AUTOCOMMIT=PASS\n";
 }

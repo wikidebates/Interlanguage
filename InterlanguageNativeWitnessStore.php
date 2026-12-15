@@ -23,7 +23,7 @@ final class InterlanguageNativeWitnessStore {
 	private const COMMITTED = 1;
 	private const MAX_PAYLOAD = 2048;
 
-	private static function database(): IDatabase {
+	private static function writerDatabase(): IDatabase {
 		$db = MediaWikiServices::getInstance()->getConnectionProvider()->getPrimaryDatabase();
 		if ( $db->getDomainID() !== WikiMap::getCurrentWikiId() ||
 			$db->getReferenceRole() !== ILoadBalancer::DB_PRIMARY ) {
@@ -49,7 +49,7 @@ final class InterlanguageNativeWitnessStore {
 		if ( $pageid <= 0 ) {
 			throw new InvalidArgumentException( 'Invalid native witness page' );
 		}
-		$db = self::database();
+		$db = self::writerDatabase();
 		$wiki = WikiMap::getCurrentWikiId();
 		$payload = null;
 		if ( $witness !== null && InterlanguageNativeMappingWitness::isValidForWiki( $witness, $wiki ) &&
@@ -111,7 +111,7 @@ final class InterlanguageNativeWitnessStore {
 			return false;
 		}
 		try {
-			$db = self::database();
+			$db = InterlanguageNativeMappingWitness::observationDatabase();
 			$row = self::row( $db, $pageid );
 			if ( $row === null || $row['state'] !== self::PENDING ||
 				$row['generation'] !== $generation ) {
@@ -119,6 +119,9 @@ final class InterlanguageNativeWitnessStore {
 			}
 			$witness = self::decode( $row, $pageid );
 			if ( $witness === null || !InterlanguageNativeMappingWitness::observesCurrentNativeRows( $witness ) ) {
+				return false;
+			}
+			if ( $db->trxLevel() || $db->getFlag( IDatabase::DBO_TRX ) ) {
 				return false;
 			}
 			$db->update( self::TABLE, [ 'inw_state' => self::COMMITTED ], [
@@ -141,7 +144,7 @@ final class InterlanguageNativeWitnessStore {
 			return null;
 		}
 		try {
-			$db = self::database();
+			$db = InterlanguageNativeMappingWitness::observationDatabase();
 			$before = self::row( $db, $pageid );
 			if ( $before === null || $before['state'] !== self::COMMITTED ) {
 				return null;
@@ -149,6 +152,7 @@ final class InterlanguageNativeWitnessStore {
 			$witness = self::decode( $before, $pageid );
 			if ( $witness === null ||
 				!InterlanguageNativeMappingWitness::observesCurrentNativeRows( $witness ) ||
+				$db->trxLevel() || $db->getFlag( IDatabase::DBO_TRX ) ||
 				self::row( $db, $pageid ) !== $before ) {
 				return null;
 			}

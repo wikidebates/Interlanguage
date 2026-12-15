@@ -9,6 +9,7 @@ use MediaWiki\Revision\RenderedRevision;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Title\Title;
 use MediaWiki\WikiMap\WikiMap;
+use Wikimedia\Rdbms\IDatabase;
 use Wikimedia\Rdbms\ILoadBalancer;
 
 /**
@@ -158,6 +159,26 @@ final class InterlanguageNativeMappingWitness {
 	}
 
 	/**
+	 * Use an explicitly non-transactional primary connection. Never
+	 * reuse the caller's consistent-read snapshot or commit its work.
+	 * This matches the independent read boundary in Wikidebates'
+	 * FileTransclusionWitness. It improves visibility of committed
+	 * changes, but is NOT serialization with writers.
+	 */
+	public static function observationDatabase(): IDatabase {
+		$db = MediaWikiServices::getInstance()->getDBLoadBalancer()->getConnection(
+			ILoadBalancer::DB_PRIMARY, [], false, ILoadBalancer::CONN_TRX_AUTOCOMMIT
+		);
+		if ( $db->getType() !== 'mysql' ||
+			$db->getDomainID() !== WikiMap::getCurrentWikiId() ||
+			$db->getReferenceRole() !== ILoadBalancer::DB_PRIMARY ||
+			$db->trxLevel() || $db->getFlag( IDatabase::DBO_TRX ) ) {
+			throw new RuntimeException( 'Fresh native witness observation unavailable' );
+		}
+		return $db;
+	}
+
+	/**
 	 * Observation in the source wiki's own runtime only. Refuse an older
 	 * producer even if langlinks still matches its digest, and refuse
 	 * native/supplemental mixtures in this first narrowly scoped predicate.
@@ -180,17 +201,16 @@ final class InterlanguageNativeMappingWitness {
 				return false;
 			}
 			$services = MediaWikiServices::getInstance();
-			$db = $services->getConnectionProvider()->getPrimaryDatabase();
-			if ( $db->getDomainID() !== $wiki || $db->getReferenceRole() !== ILoadBalancer::DB_PRIMARY ) {
-				return false;
-			}
+			$db = self::observationDatabase();
 			$before = self::sample( $db, $witness );
 			if ( $before === null || !$services->getPermissionManager()->userCan(
 				'read', $services->getUserFactory()->newAnonymous(), $title, PermissionManager::RIGOR_SECURE
 			) ) {
 				return false;
 			}
-			return self::sample( $db, $witness ) === $before;
+			// Recheck the connection contract after executing permission hooks.
+			return !$db->trxLevel() && !$db->getFlag( IDatabase::DBO_TRX ) &&
+				self::sample( $db, $witness ) === $before;
 		} catch ( \Throwable $error ) {
 			return false;
 		}
