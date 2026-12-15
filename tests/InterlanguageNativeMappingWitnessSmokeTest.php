@@ -274,6 +274,7 @@ namespace {
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessStore.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageDirectPairObservation.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageAuthenticatedPairObservation.php';
+	require_once dirname( __DIR__ ) . '/InterlanguagePrivatePairTransport.php';
 	define( 'NS_MAIN', 0 );
 	class InterlanguageExtension {
 		public static array $mapping = [];
@@ -684,5 +685,109 @@ namespace {
 	checkNativeWitness( $pair::dependent( $verified, $peer ) === null, 'Authenticated receipt is not target authorization' );
 	$permissions->allowed = true;
 	echo "INTERLANGUAGE_AUTHENTICATED_PAIR_OBSERVATION=PASS\n";
+
+	// Actual kernel Unix socket + libcurl. A fork exists only in this test
+	// server; neither the production client nor the frame adapter forks.
+	checkNativeWitness( extension_loaded( 'curl' ) && function_exists( 'pcntl_fork' ), 'Socket test dependencies' );
+	$transport = InterlanguagePrivatePairTransport::class;
+	$encodeFrame = static fn ( array $v ): string => json_encode(
+		$v, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+	);
+	$pending = $auth::challenge( $approvedPair, 4, 'Peer', $key );
+	$wire = $encodeFrame( $pending );
+	$beSource();
+	$observations = $services->observationRequests;
+	foreach ( [ '', str_repeat( 'x', 4097 ), $wire . "\n",
+		'{"version":1,' . substr( $wire, 1 ) ] as $bad ) {
+		checkNativeWitness( $transport::answerFrame( $bad, $approvedPair, $key ) === null,
+			'Refuse noncanonical request frame' );
+	}
+	checkNativeWitness( $services->observationRequests === $observations, 'Bad frames refused before source SQL' );
+	$frame = $transport::answerFrame( $wire, $approvedPair, $key );
+	$beDependent();
+	checkNativeWitness( is_string( $frame ) && $auth::consume(
+		$pending, json_decode( $frame, true, 8, JSON_THROW_ON_ERROR ), $approvedPair, $key
+	) === $source, 'Framing retains actual authenticated observation' );
+
+	$root = sys_get_temp_dir() . '/ill-socket-' . bin2hex( random_bytes( 8 ) );
+	checkNativeWitness( mkdir( $root, 0700 ), 'Private socket directory' );
+	$socket = $root . '/pair.sock';
+	try {
+		checkNativeWitness( $transport::observe( $socket, $approvedPair, 4, 'Peer', $key ) === null,
+			'Missing socket refuses' );
+		foreach ( [ 'valid', 'wrong-key', 'duplicate', 'tampered', 'oversize', 'truncated',
+			'redirect', 'wrong-type', 'double-length', 'encoded', 'slow' ] as $case ) {
+			$listener = stream_socket_server( 'unix://' . $socket, $errno, $errstr );
+			checkNativeWitness( is_resource( $listener ) && chmod( $socket, 0600 ), 'Private kernel listener' );
+			$pid = pcntl_fork();
+			checkNativeWitness( $pid >= 0, 'Start disposable socket server' );
+			if ( $pid === 0 ) {
+				$client = @stream_socket_accept( $listener, 3 );
+				if ( !is_resource( $client ) ) { exit( 2 ); }
+				stream_set_timeout( $client, 2 );
+				if ( fgets( $client, 4097 ) !== "POST /wd-interlanguage-pair-v1 HTTP/1.1\r\n" ) { exit( 3 ); }
+				$length = 0;
+				$head = 0;
+				while ( ( $line = fgets( $client, 4097 ) ) !== false && $line !== "\r\n" ) {
+					$head += strlen( $line );
+					if ( $head > 4096 ) { exit( 4 ); }
+					if ( preg_match( '/^Content-Length: ([1-9][0-9]{0,3})\r\n$/iD', $line, $m ) ) {
+						$length = (int)$m[1];
+					}
+				}
+				if ( $line !== "\r\n" || $length < 1 || $length > 4096 ) { exit( 5 ); }
+				$request = stream_get_contents( $client, $length );
+				if ( !is_string( $request ) || strlen( $request ) !== $length ) { exit( 6 ); }
+				$beSource();
+				$answer = $transport::answerFrame( $request, $approvedPair, $case === 'wrong-key' ? $otherKey : $key );
+				if ( $case === 'wrong-key' ) {
+					if ( $answer !== null ) { exit( 7 ); }
+					$answer = 'null';
+				} elseif ( $answer === null ) { exit( 8 ); }
+				$type = 'application/json';
+				$status = '200 OK';
+				$extra = '';
+				if ( $case === 'duplicate' ) { $answer = '{"version":1,' . substr( $answer, 1 ); }
+				if ( $case === 'tampered' ) {
+					$changed = json_decode( $answer, true, 8, JSON_THROW_ON_ERROR );
+					$changed['observation']['revision']++;
+					$answer = $encodeFrame( $changed );
+				}
+				if ( $case === 'oversize' ) { $answer = str_repeat( 'x', 4097 ); }
+				if ( $case === 'redirect' ) {
+					$status = '302 Found';
+					$extra = "Location: http://localhost/other\r\n";
+				}
+				if ( $case === 'wrong-type' ) { $type = 'text/html'; }
+				if ( $case === 'double-length' ) { $extra = 'Content-Length: ' . strlen( $answer ) . "\r\n"; }
+				if ( $case === 'encoded' ) { $extra = "Content-Encoding: gzip\r\n"; }
+				if ( $case === 'slow' ) { usleep( 800000 ); }
+				$size = strlen( $answer ) + ( $case === 'truncated' ? 1 : 0 );
+				@fwrite( $client, "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: $size\r\n" .
+					$extra . "Connection: close\r\n\r\n" . $answer );
+				fclose( $client );
+				fclose( $listener );
+				exit( 0 );
+			}
+			fclose( $listener );
+			$received = $transport::observe( $socket, $approvedPair, 4, 'Peer', $key );
+			pcntl_waitpid( $pid, $childStatus );
+			unlink( $socket );
+			checkNativeWitness( pcntl_wifexited( $childStatus ) && pcntl_wexitstatus( $childStatus ) === 0,
+				'Disposable source exchanged the actual challenge: ' . $case );
+			checkNativeWitness( $received === ( $case === 'valid' ? $source : null ),
+				'Bounded authenticated socket exchange: ' . $case );
+		}
+		$listener = stream_socket_server( 'unix://' . $socket, $errno, $errstr );
+		checkNativeWitness( is_resource( $listener ) && chmod( $socket, 0666 ), 'Public socket negative fixture' );
+		checkNativeWitness( $transport::observe( $socket, $approvedPair, 4, 'Peer', $key ) === null,
+			'Public socket refused without request' );
+		fclose( $listener );
+		unlink( $socket );
+	} finally {
+		if ( file_exists( $socket ) ) { unlink( $socket ); }
+		rmdir( $root );
+	}
+	echo "INTERLANGUAGE_PRIVATE_PAIR_SOCKET=PASS\n";
 }
 

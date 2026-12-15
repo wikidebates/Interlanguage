@@ -15,7 +15,8 @@
 		"InterlanguageNativeMappingWitness": "InterlanguageNativeMappingWitness.php",
 		"InterlanguageNativeWitnessStore": "InterlanguageNativeWitnessStore.php",
 		"InterlanguageDirectPairObservation": "InterlanguageDirectPairObservation.php",
-		"InterlanguageAuthenticatedPairObservation": "InterlanguageAuthenticatedPairObservation.php"
+		"InterlanguageAuthenticatedPairObservation": "InterlanguageAuthenticatedPairObservation.php",
+		"InterlanguagePrivatePairTransport": "InterlanguagePrivatePairTransport.php"
 	},
 
 	"Hooks": {
