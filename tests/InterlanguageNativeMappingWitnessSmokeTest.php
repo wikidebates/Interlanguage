@@ -95,8 +95,14 @@ namespace MediaWiki\Revision {
 		public function getOptions(): self { return $this; }
 		public function getInterfaceMessage(): bool { return $this->interface; }
 		// Any attempt to materialize another ParserOutput fails the test.
-		public function getRevisionParserOutput(): never {
-			throw new \LogicException( 'Lazy rendering forbidden' );
+		public ?\MediaWiki\Parser\ParserOutput $materialized = null;
+		public int $materializedRequests = 0;
+		public function getRevisionParserOutput( array $hints = [] ): \MediaWiki\Parser\ParserOutput {
+			$this->materializedRequests++;
+			if ( $this->materialized === null || $hints !== [ 'generate-html' => false ] ) {
+				throw new \LogicException( 'Lazy rendering forbidden' );
+			}
+			return $this->materialized;
 		}
 	}
 }
@@ -272,6 +278,7 @@ namespace {
 
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeMappingWitness.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessStore.php';
+	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessProducer.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageDirectPairObservation.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageAuthenticatedPairObservation.php';
 	require_once dirname( __DIR__ ) . '/InterlanguagePrivatePairTransport.php';
@@ -442,6 +449,76 @@ namespace {
 	checkNativeWitness( $threw, 'Failed invalidation must propagate to writer' );
 	$db->fail = false;
 	echo "INTERLANGUAGE_NATIVE_WITNESS_REGISTER=PASS\n";
+
+	// Real production hook class, with the same isolated native DB doubles.
+	$producer = InterlanguageNativeWitnessProducer::class;
+	$wgInterlanguageNativeWitnessWriterWiki = false;
+	$rendered->materialized = $output;
+	$updates = [ $update ];
+	$before = $services->writerRequests;
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $services->writerRequests === $before && $rendered->materializedRequests === 0,
+		'Disabled writer performs no work' );
+	$wgInterlanguageNativeWitnessWriterWiki = 'otherWiki';
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	checkNativeWitness( $services->writerRequests === $before, 'Wrong wiki refuses writer' );
+	$wgInterlanguageNativeWitnessWriterWiki = 'centralWiki';
+	\MediaWiki\Registration\ExtensionRegistry::$central = false;
+	$producer::onLinksUpdate( $update );
+	checkNativeWitness( $services->writerRequests === $before, 'Dependent runtime refuses writer' );
+	\MediaWiki\Registration\ExtensionRegistry::$central = true;
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Native pending before completion' );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === $capture(), 'Exact native update completes' );
+	$committed = $db->register;
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $db->register === $committed, 'Duplicate completion no-op' );
+	$otherUpdate = new LinksUpdate( $title, $output, 4 );
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	$next = [ $otherUpdate ];
+	$producer::onRevisionDataUpdates( $title, $rendered, $next );
+	$producer::onLinksUpdate( $otherUpdate );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Old hook completion cannot publish over new generation' );
+	$producer::onLinksUpdateComplete( $otherUpdate, null );
+	checkNativeWitness( $store::readObserved( 4 ) !== null, 'Matching newer update completes' );
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$output->historicalSources = [ [ 'pageid' => 6, 'revision' => 10, 'namespace' => 0, 'title' => 'Changed' ] ];
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Changed original source manifest refuses' );
+	$output->historicalSources = [];
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) !== null, 'Restore native witness' );
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Unwitnessed update supersedes register' );
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$producer::onLinksUpdate( $update );
+	$producer::onLinksUpdateComplete( $update, null );
+	$deletion = new LinksDeletionUpdate( $title, $output, 4 );
+	$producer::onLinksUpdate( $deletion );
+	$producer::onLinksUpdateComplete( $deletion, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Deletion invalidates without completion' );
+	$producer::onRevisionDataUpdates( $title, $rendered, $updates );
+	$db->fail = true;
+	$threw = false;
+	try { $producer::onLinksUpdate( $update ); } catch ( \RuntimeException $error ) { $threw = true; }
+	checkNativeWitness( $threw, 'Failed begin stops native writer' );
+	$db->fail = false;
+	$producer::onLinksUpdateComplete( $update, null );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Failed begin cannot complete' );
+	$wgInterlanguageNativeWitnessWriterWiki = false;
+	echo "INTERLANGUAGE_NATIVE_WITNESS_PRODUCER_HOOKS=PASS\n";
+
 
 	// Deliberately give the ordinary writer a separate stale snapshot.
 	// No observation, including completion, may consult it or commit it.
