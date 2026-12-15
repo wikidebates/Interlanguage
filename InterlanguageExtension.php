@@ -36,6 +36,13 @@ class InterlanguageExtension {
 	 */
 	public const ORIGIN_DATA = 'interlanguage-producer-origin-v1';
 
+	/**
+	 * Binds the exact automatic UI properties expected from the producer.
+	 * A separate key keeps v1-only historical observations unclassified.
+	 * Not a MAC, source-visibility witness or admission decision.
+	 */
+	public const ORIGIN_UI_DATA = 'interlanguage-automatic-ui-binding-v1';
+
 	private const MAX_REDIRECT_DEPTH = 16;
 	private const MAX_REDIRECT_TITLES = 64;
 
@@ -200,7 +207,108 @@ class InterlanguageExtension {
 			$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
 			$title->getNamespace(), $title->getDBkey(), $state, $data,
 		] ) );
-		$output->appendExtensionData( self::ORIGIN_DATA, 'automatic:' . $state . ':' . $hash );
+		$marker = 'automatic:' . $state . ':' . $hash;
+		$output->appendExtensionData( self::ORIGIN_DATA, $marker );
+
+		// Bind the EXPECTED properties from the actual producer inputs,
+		// not arbitrary values already present in the ParserOutput. If
+		// another producer contributes page links, inspection must refuse.
+		if ( $state === 'no-match' && $data === [] ) {
+			$links = $pages = null;
+		} elseif ( in_array( $state, [ 'native', 'supplemental', 'same-title' ], true ) &&
+			is_array( $data['links'] ?? null ) && is_string( $data['centralTitle'] ?? null ) &&
+			$data['links'] !== [] && $data['centralTitle'] !== '' ) {
+			$links = serialize( $data['links'] );
+			$pages = serialize( [ $data['centralTitle'] => true ] );
+		} else {
+			return;
+		}
+		$binding = self::automaticUiBinding( $title, $marker, $links, $pages );
+		if ( $binding !== null ) {
+			$output->appendExtensionData( self::ORIGIN_UI_DATA, $binding );
+		}
+	}
+
+	/**
+	 * Pure fingerprint of the original automatic UI payload and configured
+	 * subject context. Does not read DB, page_props tables, or permissions.
+	 * Do not substitute for the authenticated durable-file envelope.
+	 */
+	private static function automaticUiBinding(
+		Title $title, string $marker, ?string $links, ?string $pages
+	): ?string {
+		global $wgDBname, $wgDBprefix, $wgLanguageCode,
+			$wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
+		if ( !is_string( $wgDBname ) || $wgDBname === '' || !is_string( $wgDBprefix ) ||
+			!is_string( $wgLanguageCode ) || $wgLanguageCode === '' ||
+			!is_string( $wgInterlanguageExtensionDB ) || $wgInterlanguageExtensionDB === '' ||
+			!is_string( $wgInterlanguageExtensionInterwiki ) || $wgInterlanguageExtensionInterwiki === '' ||
+			$wgLanguageCode === rtrim( $wgInterlanguageExtensionInterwiki, ':' ) ||
+			( $links !== null && strlen( $links ) > 65536 ) ||
+			( $pages !== null && strlen( $pages ) > 65536 ) ) {
+			return null;
+		}
+		return hash( 'sha256', serialize( [
+			self::ORIGIN_UI_DATA, $wgDBname, $wgDBprefix, $wgInterlanguageExtensionDB,
+			$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
+			$title->getNamespace(), $title->getDBkey(), $marker, $links, $pages,
+		] ) );
+	}
+
+	/**
+	 * Classify only an original automatic UI observation with matching
+	 * producer-bound properties. Missing/legacy/mixed/unknown observations,
+	 * native language links and inconsistent module/property data refuse.
+	 *
+	 * This is a prerequisite for a future split content/UI renderer, NOT
+	 * authorization to remove any cache veto or replay any HTML. It does
+	 * not establish absence of other body producers, current visibility,
+	 * source revisions, completeness of mappings, or a mutation fence.
+	 * There is intentionally no call from a production renderer yet.
+	 *
+	 * @internal
+	 */
+	public static function inspectOriginalAutomaticOutput( ParserOutput $output, Title $title ): ?string {
+		try {
+			if ( !$title->canExist() || $title->isExternal() || $title->getFragment() !== '' ||
+				$title->getNamespace() < 0 || $output->getLanguageLinks() !== [] ) {
+				return null;
+			}
+			$origin = $output->getExtensionData( self::ORIGIN_DATA );
+			$bindings = $output->getExtensionData( self::ORIGIN_UI_DATA );
+			if ( !is_array( $origin ) || count( $origin ) !== 1 || reset( $origin ) !== true ||
+				!is_array( $bindings ) || count( $bindings ) !== 1 || reset( $bindings ) !== true ) {
+				return null;
+			}
+			$marker = array_key_first( $origin );
+			$binding = array_key_first( $bindings );
+			if ( !is_string( $marker ) ||
+				!preg_match( '/\Aautomatic:(native|supplemental|same-title|no-match):[0-9a-f]{64}\z/D', $marker, $match ) ||
+				!is_string( $binding ) || !preg_match( '/\A[0-9a-f]{64}\z/D', $binding ) ) {
+				return null;
+			}
+			$state = $match[1];
+			$properties = $output->getPageProperties();
+			$hasModule = in_array( 'ext.Interlanguage', $output->getModules(), true );
+			$links = $pages = null;
+			if ( $state === 'no-match' ) {
+				if ( $hasModule || array_key_exists( 'wikirouge-langlinks', $properties ) ||
+					array_key_exists( 'interlanguage_pages', $properties ) ) {
+					return null;
+				}
+			} else {
+				$links = $properties['wikirouge-langlinks'] ?? null;
+				$pages = $properties['interlanguage_pages'] ?? null;
+				if ( !$hasModule || !is_string( $links ) || $links === '' ||
+					!is_string( $pages ) || $pages === '' ) {
+					return null;
+				}
+			}
+			$expected = self::automaticUiBinding( $title, $marker, $links, $pages );
+			return $expected !== null && hash_equals( $expected, $binding ) ? $state : null;
+		} catch ( \Throwable $error ) {
+			return null;
+		}
 	}
 
 	/**

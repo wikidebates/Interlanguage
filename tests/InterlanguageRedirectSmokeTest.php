@@ -64,6 +64,33 @@ namespace {
 		}
 	}
 
+	class ParserOutput {
+		public array $data = [];
+		public array $properties = [];
+		public array $modules = [];
+		public array $nativeLinks = [];
+
+		public function appendExtensionData( string $key, string $value ): void {
+			$this->data[$key][$value] = true;
+		}
+
+		public function getExtensionData( string $key ): mixed {
+			return $this->data[$key] ?? null;
+		}
+
+		public function getPageProperties(): array {
+			return $this->properties;
+		}
+
+		public function getModules(): array {
+			return $this->modules;
+		}
+
+		public function getLanguageLinks(): array {
+			return $this->nativeLinks;
+		}
+	}
+
 	define( 'NS_MAIN', 0 );
 	require_once dirname( __DIR__ ) . '/InterlanguageExtension.php';
 
@@ -329,27 +356,91 @@ namespace {
 	// Observation markers use MW's append/union contract. Exercise their
 	// exact generation without asserting that this is a complete witness.
 	$record = new \ReflectionMethod( \InterlanguageExtension::class, 'recordAutomaticOrigin' );
-	$output = new class {
-		public array $origin = [];
-		public function appendExtensionData( string $key, string $value ): void {
-			verifyRedirect( $key === \InterlanguageExtension::ORIGIN_DATA, 'Dedicated producer key' );
-			$this->origin[$value] = true;
-		}
-	};
+	$output = new ParserOutput();
+	$wgDBname = 'dependentWiki';
+	$wgDBprefix = '';
+	$originKey = \InterlanguageExtension::ORIGIN_DATA;
+	$bindingKey = \InterlanguageExtension::ORIGIN_UI_DATA;
 	$record->invoke( $inspector, $output, $subject, 'no-match', [] );
-	$firstOrigin = $output->origin;
+	$firstOrigin = $output->data[$originKey];
 	$record->invoke( $inspector, $output, $subject, 'no-match', [] );
-	verifyRedirect( $output->origin === $firstOrigin && count( $firstOrigin ) === 1,
+	verifyRedirect( $output->data[$originKey] === $firstOrigin && count( $firstOrigin ) === 1,
 		'Identical original observations deduplicate' );
 	$record->invoke( $inspector, $output, $subject, 'ambiguous-native', [] );
 	$record->invoke( $inspector, $output, new Title( 0, 'Another' ), 'no-match', [] );
 	$record->invoke( $inspector, $output, $subject, 'native', [ 'links' => [ 'fr:First' ] ] );
 	$record->invoke( $inspector, $output, $subject, 'native', [ 'links' => [ 'fr:Second' ] ] );
-	verifyRedirect( count( $output->origin ) === 5, 'Different states, subjects and payloads stay distinct' );
-	foreach ( array_keys( $output->origin ) as $marker ) {
+	verifyRedirect( count( $output->data[$originKey] ) === 5, 'Different states, subjects and payloads stay distinct' );
+	foreach ( array_keys( $output->data[$originKey] ) as $marker ) {
 		verifyRedirect( preg_match( '/\Aautomatic:[a-z-]+:[0-9a-f]{64}\z/D', $marker ) === 1,
 			'Marker contains only state and digest, not raw title or remote link data' );
 	}
+
+	// An original binding matches only its exact context and UI bytes.
+	// These are pure unit controls; they do not simulate public authority.
+	$classify = static fn ( ParserOutput $po, ?Title $title = null ) =>
+		\InterlanguageExtension::inspectOriginalAutomaticOutput( $po, $title ?? $subject );
+	$absent = new ParserOutput();
+	$record->invoke( $inspector, $absent, $subject, 'no-match', [] );
+	verifyRedirect( $classify( $absent ) === 'no-match', 'Bound no-match observation' );
+	$payload = [
+		'central' => [ 101, 0, 'French_native' ],
+		'links' => [ [ 'lang' => 'fr', '*' => 'French_native' ] ],
+		'centralTitle' => 'French_native',
+	];
+	$present = new ParserOutput();
+	$present->modules = [ 'ext.Interlanguage' ];
+	$present->properties = [
+		'wikirouge-langlinks' => serialize( $payload['links'] ),
+		'interlanguage_pages' => serialize( [ 'French_native' => true ] ),
+	];
+	$record->invoke( $inspector, $present, $subject, 'native', $payload );
+	verifyRedirect( $classify( $present ) === 'native', 'Exact original automatic payload' );
+	foreach ( [ 'supplemental', 'same-title' ] as $kind ) {
+		$copy = clone $present;
+		$copy->data = [];
+		$record->invoke( $inspector, $copy, $subject, $kind, $payload );
+		verifyRedirect( $classify( $copy ) === $kind, 'Supported observed automatic state' );
+	}
+	$mutations = [
+		'old marker only' => static function ( $po ) use ( $bindingKey ) { unset( $po->data[$bindingKey] ); },
+		'missing origin' => static function ( $po ) use ( $originKey ) { unset( $po->data[$originKey] ); },
+		'mixed magic' => static function ( $po ) use ( $originKey ) { $po->data[$originKey]['magic'] = true; },
+		'altered origin' => static function ( $po ) use ( $originKey ) { $po->data[$originKey] = [ 'automatic:native:' . str_repeat( '0', 64 ) => true ]; },
+		'multiple bindings' => static function ( $po ) use ( $bindingKey ) { $po->data[$bindingKey][str_repeat( '0', 64 )] = true; },
+		'invalid binding value' => static function ( $po ) use ( $bindingKey ) { $po->data[$bindingKey][array_key_first( $po->data[$bindingKey] )] = 1; },
+		'modified links' => static function ( $po ) { $po->properties['wikirouge-langlinks'] = 'other'; },
+		'added central page' => static function ( $po ) { $po->properties['interlanguage_pages'] = serialize( [ 'French_native' => true, 'Other' => true ] ); },
+		'missing properties' => static function ( $po ) { $po->properties = []; },
+		'oversized property' => static function ( $po ) { $po->properties['interlanguage_pages'] = str_repeat( 'x', 65537 ); },
+		'missing module' => static function ( $po ) { $po->modules = []; },
+		'native language link' => static function ( $po ) { $po->nativeLinks = [ 'de:Other' ]; },
+	];
+	foreach ( $mutations as $name => $mutate ) {
+		$copy = clone $present;
+		$mutate( $copy );
+		verifyRedirect( $classify( $copy ) === null, 'Refuse ' . $name );
+	}
+	$copy = clone $absent;
+	$copy->properties['interlanguage_pages'] = null;
+	verifyRedirect( $classify( $copy ) === null, 'Explicit property is not observed absence' );
+	$copy = clone $absent;
+	$copy->modules = [ 'ext.Interlanguage' ];
+	verifyRedirect( $classify( $copy ) === null, 'Unexpected module on absence' );
+	verifyRedirect( $classify( $present, new Title( 0, 'Another' ) ) === null, 'Refuse copied subject' );
+	verifyRedirect( $classify( $present, new Title( 10, 'Target' ) ) === null, 'Refuse copied namespace' );
+	$wgDBprefix = 'other_';
+	verifyRedirect( $classify( $present ) === null, 'Refuse changed local DB prefix' );
+	$wgDBprefix = '';
+	$wgInterlanguageExtensionDB = 'otherCentral';
+	verifyRedirect( $classify( $present ) === null, 'Refuse changed central DB context' );
+	$wgInterlanguageExtensionDB = 'centralWiki';
+	$unknown = new ParserOutput();
+	$record->invoke( $inspector, $unknown, $subject, 'ambiguous-native', [] );
+	verifyRedirect( $classify( $unknown ) === null, 'Ambiguity is never bound absence' );
+	verifyRedirect( $classify( $output ) === null, 'Multiple original observations refuse' );
+	verifyRedirect( $classify( new ParserOutput() ) === null, 'Old output without producer observations' );
+	echo "INTERLANGUAGE_AUTOMATIC_UI_BINDING=PASS\n";
 
 	echo "Interlanguage redirect and automatic mapping inspection smoke tests: OK\n";
 }

@@ -128,12 +128,16 @@ namespace {
 	// production hook, instead of an untyped placeholder.
 	class OriginTestOutput {
 		public array $origin = [];
+		public array $bindings = [];
 
 		public function appendExtensionData( string $key, string $value ): void {
-			if ( $key !== \InterlanguageExtension::ORIGIN_DATA ) {
+			if ( $key === \InterlanguageExtension::ORIGIN_DATA ) {
+				$this->origin[$value] = true;
+			} elseif ( $key === \InterlanguageExtension::ORIGIN_UI_DATA ) {
+				$this->bindings[$value] = true;
+			} else {
 				throw new \RuntimeException( 'Unexpected extension data key' );
 			}
-			$this->origin[$value] = true;
 		}
 	}
 
@@ -146,6 +150,8 @@ namespace {
 		}
 	}
 
+	$wgDBname = 'dependentWiki';
+	$wgDBprefix = '';
 	$wgInterlanguageExtensionDB = 'centralWiki';
 	$wgLanguageCode = 'fr';
 	$wgInterlanguageExtensionInterwiki = 'en:';
@@ -157,7 +163,8 @@ namespace {
 	$output = new OriginTestOutput();
 	$extension->onContentAlterParserOutput( null, $title, $output );
 	assertInterlanguageDatabase(
-		count( $output->origin ) === 1 &&
+		count( $output->origin ) === 1 && count( $output->bindings ) === 1 &&
+			preg_match( '/\A[0-9a-f]{64}\z/D', array_key_first( $output->bindings ) ) === 1 &&
 			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
 		'The actual automatic producer records its observed absence'
 	);
@@ -183,7 +190,8 @@ namespace {
 	$output = new OriginTestOutput();
 	$extension->onContentAlterParserOutput( null, $title, $output );
 	assertInterlanguageDatabase(
-		count( $output->origin ) === 1 &&
+		count( $output->origin ) === 1 && count( $output->bindings ) === 1 &&
+			preg_match( '/\A[0-9a-f]{64}\z/D', array_key_first( $output->bindings ) ) === 1 &&
 			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
 		'The actual automatic producer records its observed absence'
 	);
