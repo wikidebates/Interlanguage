@@ -115,42 +115,9 @@ class InterlanguageExtension {
 
 		$foreignDB = $this->foreignDbw;
 		$db = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-		$targets = $this->getLocalRedirectTitles( $db, $title );
-		if ( $targets === null ) {
-			// A truncated alias search cannot establish an unambiguous mapping.
-			return true;
-		}
-		$candidates = self::findCentralCandidates( $foreignDB, $targets, $wgLanguageCode, true );
-		if ( $candidates === null || count( $candidates ) > 1 ) {
-			return true;
-		}
-		if ( !$candidates ) {
-			// A native claim always wins over a supplemental claim, even
-			// when the latter belongs to a different central page.
-			$candidates = self::findCentralCandidates( $foreignDB, $targets, $wgLanguageCode, false );
-			if ( $candidates === null || count( $candidates ) > 1 ) {
-				return true;
-			}
-		}
-		$row = reset( $candidates );
-		$sameTitleFallback = !$row;
-		if ( $row && (int)$row->page_is_redirect ) {
-			// A mapping attached to a central redirect is not proof that its
-			// destination has the same translation group.
-			return true;
-		}
-		if ( $sameTitleFallback ) {
-			$row = $foreignDB->selectRow(
-				'page',
-				'*',
-				[
-					'page_namespace' => $title->getNamespace(),
-					'page_title' => $title->getDBkey(),
-					'page_is_redirect' => 0,
-				],
-				__METHOD__
-			);
-		}
+		$selection = $this->resolveAutomaticCandidate( $db, $foreignDB, $title, $wgLanguageCode );
+		$row = $selection['row'] ?? false;
+		$sameTitleFallback = $selection['state'] === 'same-title';
 		if ( $row ) {
 			$pageId = $row->page_id;
 			$a = $this->readLinksFromCentralDB( $foreignDB, $pageId );
@@ -189,26 +156,9 @@ class InterlanguageExtension {
 			}
 			$parserOutput->addModules( [ 'ext.Interlanguage' ] );
 
-			$foreignLang = substr( $wgInterlanguageExtensionInterwiki, 0, -1 );
-			$foreignTitle = null;
-			$wikirougeLanglinks = [];
-			foreach ( $a as $value ) {
-				if ( $value['lang'] === $foreignLang ) {
-					$foreignTitle = $value['*'];
-				} elseif ( $value['lang'] === $wgLanguageCode ){
-					continue;
-				}
-				$wikirougeLanglinks[] = $value;
-			}
-			if ( !$foreignTitle ) {
-				$foreignNamespace = (int)$row->page_namespace;
-				$foreignTitle = $row->page_title;
-				if ( $foreignNamespace !== 0 ) {
-					$canonicalNamespaces = MediaWikiServices::getInstance()->getNamespaceInfo()->getCanonicalNamespaces();
-					$foreignTitle = $canonicalNamespaces[$foreignNamespace] . ":" . $foreignTitle;
-				}
-				$wikirougeLanglinks[] = [ 'lang' => $foreignLang, '*' => $foreignTitle ];
-			}
+			[ $wikirougeLanglinks, $foreignTitle ] = $this->automaticLinkData(
+				$row, $a, $wgLanguageCode, substr( $wgInterlanguageExtensionInterwiki, 0, -1 )
+			);
 			$parserOutput->setPageProperty( 'wikirouge-langlinks', serialize( $wikirougeLanglinks ) );
 			$this->addPageLink( $parserOutput, $foreignTitle );
 
@@ -218,6 +168,146 @@ class InterlanguageExtension {
 //			$parserOutput->setProperty( 'interlanguage_pages', @serialize( $ilp ) );
 		}
 		return true;
+	}
+
+	/**
+	 * Shared candidate selection for the existing producer and the read-only
+	 * inspection. Keep native precedence, bounded aliases and same-title
+	 * fallback exactly as in the original producer. No mutation here.
+	 *
+	 * @return array{state:string,row?:object}
+	 */
+	private function resolveAutomaticCandidate( $localDb, $centralDb, Title $title, string $language ): array {
+		$targets = $this->getLocalRedirectTitles( $localDb, $title );
+		if ( $targets === null ) {
+			return [ 'state' => 'incomplete-aliases' ];
+		}
+		$state = 'native';
+		$candidates = self::findCentralCandidates( $centralDb, $targets, $language, true );
+		if ( $candidates === null || count( $candidates ) > 1 ) {
+			return [ 'state' => $candidates === null ? 'incomplete-native' : 'ambiguous-native' ];
+		}
+		if ( !$candidates ) {
+			$state = 'supplemental';
+			$candidates = self::findCentralCandidates( $centralDb, $targets, $language, false );
+			if ( $candidates === null || count( $candidates ) > 1 ) {
+				return [ 'state' => $candidates === null ? 'incomplete-supplemental' : 'ambiguous-supplemental' ];
+			}
+		}
+		$row = reset( $candidates );
+		if ( $row && (int)$row->page_is_redirect ) {
+			return [ 'state' => 'central-redirect' ];
+		}
+		if ( !$row ) {
+			$state = 'same-title';
+			$row = $centralDb->selectRow(
+				'page',
+				'*',
+				[
+					'page_namespace' => $title->getNamespace(),
+					'page_title' => $title->getDBkey(),
+					'page_is_redirect' => 0,
+				],
+				__METHOD__
+			);
+		}
+		return $row ? [ 'state' => $state, 'row' => $row ] : [ 'state' => 'no-match' ];
+	}
+
+	/**
+	 * Build the same automatic UI link data as the legacy ParserOutput
+	 * producer. This does not read page_props or execute parser magic.
+	 *
+	 * @return array{0:array,1:string}
+	 */
+	private function automaticLinkData( object $row, array $a, string $language, string $centralLanguage ): array {
+		$foreignLang = $centralLanguage;
+		$foreignTitle = null;
+		$wikirougeLanglinks = [];
+		foreach ( $a as $value ) {
+			if ( $value['lang'] === $foreignLang ) {
+				$foreignTitle = $value['*'];
+			} elseif ( $value['lang'] === $language ){
+				continue;
+			}
+			$wikirougeLanglinks[] = $value;
+		}
+		if ( !$foreignTitle ) {
+			$foreignNamespace = (int)$row->page_namespace;
+			$foreignTitle = $row->page_title;
+			if ( $foreignNamespace !== 0 ) {
+				$canonicalNamespaces = MediaWikiServices::getInstance()->getNamespaceInfo()->getCanonicalNamespaces();
+				$foreignTitle = $canonicalNamespaces[$foreignNamespace] . ":" . $foreignTitle;
+			}
+			$wikirougeLanglinks[] = [ 'lang' => $foreignLang, '*' => $foreignTitle ];
+		}
+		return [ $wikirougeLanglinks, $foreignTitle ];
+	}
+
+	/**
+	 * Experimental internal read-only resolution for a future dynamic
+	 * language UI. Callers must provide the configured local and central
+	 * primary DB handles, not a replica or another wiki. Never creates a
+	 * supplemental row, queues a purge, or reads cached page properties.
+	 *
+	 * This is an observation of mapping data, NOT public authorization,
+	 * an immutable source witness, a consistent cross-wiki snapshot or
+	 * proof of absence. Do not expose it as an API or serve these titles
+	 * from a durable cache without independent visibility/identity checks
+	 * and a reviewed mutation/read fence. The existing producer and cache
+	 * admission policy do not call this inspection.
+	 *
+	 * @internal
+	 * @return array{state:string,central?:array,links?:array,centralTitle?:string}
+	 */
+	public function inspectAutomaticMapping( $localDb, $centralDb, Title $title ): array {
+		global $wgInterlanguageExtensionDB, $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
+
+		$centralLanguage = rtrim( (string)$wgInterlanguageExtensionInterwiki, ':' );
+		if ( !$wgInterlanguageExtensionDB || $centralLanguage === '' ||
+			$wgLanguageCode === $centralLanguage || !$title->canExist() ||
+			$title->isExternal() || $title->getFragment() !== '' ) {
+			return [ 'state' => 'unsupported-subject' ];
+		}
+		try {
+			$local = $localDb->selectRow( 'page', [ 'page_id', 'page_is_redirect' ], [
+				'page_namespace' => $title->getNamespace(),
+				'page_title' => $title->getDBkey(),
+			], __METHOD__ );
+			if ( !$local || (int)$local->page_is_redirect ) {
+				return [ 'state' => 'unsupported-subject' ];
+			}
+			$selection = $this->resolveAutomaticCandidate( $localDb, $centralDb, $title, $wgLanguageCode );
+			$row = $selection['row'] ?? null;
+			if ( $row === null ) {
+				return [ 'state' => $selection['state'] ];
+			}
+			$links = $this->readLinksFromCentralDB( $centralDb, $row->page_id );
+			if ( $selection['state'] === 'same-title' ) {
+				$existing = $this->findLanguageTarget( $links, $wgLanguageCode );
+				if ( $existing === null ) {
+					return [ 'state' => 'same-title-unregistered' ];
+				}
+				if ( !self::matchesLocalTitle( $existing, $title ) ) {
+					return [ 'state' => 'same-title-conflict' ];
+				}
+			}
+			[ $uiLinks, $centralTitle ] = $this->automaticLinkData(
+				$row, $links, $wgLanguageCode, $centralLanguage
+			);
+			return [
+				'state' => $selection['state'],
+				'central' => [
+					'pageid' => (int)$row->page_id,
+					'namespace' => (int)$row->page_namespace,
+					'title' => $row->page_title,
+				],
+				'links' => $uiLinks,
+				'centralTitle' => $centralTitle,
+			];
+		} catch ( \Wikimedia\Rdbms\DBError $error ) {
+			return [ 'state' => 'unavailable' ];
+		}
 	}
 
 	/**

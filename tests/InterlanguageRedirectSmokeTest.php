@@ -16,6 +16,10 @@ namespace MediaWiki {
 	}
 }
 
+namespace Wikimedia\Rdbms {
+	class DBError extends \RuntimeException {}
+}
+
 namespace {
 	class Title {
 		public function __construct( private int $ns, private string $key ) {}
@@ -33,6 +37,10 @@ namespace {
 
 		public function getNsText(): string {
 			return $this->ns === 10 ? 'Model' : '';
+		}
+
+		public function canExist(): bool {
+			return true;
 		}
 
 		public function isExternal(): bool {
@@ -65,6 +73,7 @@ namespace {
 		public array $native = [];
 		public array $supplemental = [];
 		public int $calls = 0;
+		public bool $unavailable = false;
 
 		public function page( int $id, int $ns, string $key, bool $redirect = false ): void {
 			$this->pages[$ns . ':' . $key] = (object)[
@@ -82,6 +91,11 @@ namespace {
 
 		public function selectRow( $table, $fields, $conditions, $caller ) {
 			$this->calls++;
+			if ( $this->unavailable ) { throw new \Wikimedia\Rdbms\DBError( 'Fixture DB unavailable' ); }
+			if ( $table === 'page' && array_keys( $conditions ) === [ 'page_namespace', 'page_title', 'page_is_redirect' ] ) {
+				$row = $this->pages[$conditions['page_namespace'] . ':' . $conditions['page_title']] ?? false;
+				return $row && (int)$row->page_is_redirect === $conditions['page_is_redirect'] ? $row : false;
+			}
 			if ( $table === 'page' && array_keys( $conditions ) === [ 'page_namespace', 'page_title' ] ) {
 				return $this->pages[$conditions['page_namespace'] . ':' . $conditions['page_title']] ?? false;
 			}
@@ -93,6 +107,7 @@ namespace {
 
 		public function select( $tables, $fields, $conditions, $caller, $options, $joins = [] ): array {
 			$this->calls++;
+			if ( $this->unavailable ) { throw new \Wikimedia\Rdbms\DBError( 'Fixture DB unavailable' ); }
 			if ( isset( $tables['mapping'] ) ) {
 				$native = $tables['mapping'] === 'langlinks';
 				$prefix = $native ? 'll' : 'ill';
@@ -233,5 +248,81 @@ namespace {
 	verifyRedirect( $incoming->invoke( $extension, $wide, new Title( 0, 'Target' ) ) === null,
 		'Overwide alias searches cannot silently claim completeness' );
 
-	echo "Interlanguage redirect smoke tests: OK\n";
+	// Exercise the shared selector with read-only doubles. There are no
+	// insert/update/delete or job methods on these fixture DB handles.
+	// The output is a mapping observation, never a public visibility proof.
+	$wgInterlanguageExtensionDB = 'centralWiki';
+	$wgInterlanguageExtensionInterwiki = 'fr:';
+	$wgLanguageCode = 'en';
+	$local = new RedirectTestDatabase();
+	$central = new RedirectTestDatabase();
+	$local->page( 1, 0, 'Target' );
+	$local->page( 2, 0, 'Alias', true );
+	$local->redirect( 2, 0, 'Target' );
+	$central->page( 101, 0, 'French_native' );
+	$central->page( 102, 0, 'French_supplemental' );
+	$central->page( 103, 0, 'French_redirect', true );
+	$inspector = new class extends \InterlanguageExtension {
+		public array $effective = [];
+		public array $readIds = [];
+		public function readLinksFromCentralDB( $db, $articleid ): array {
+			$this->readIds[] = (int)$articleid;
+			return $this->effective[(int)$articleid] ?? [];
+		}
+	};
+	$subject = new Title( 0, 'Target' );
+	$observe = static fn () => $inspector->inspectAutomaticMapping( $local, $central, $subject );
+	$state = static function ( string $expected ) use ( $observe ): void {
+		$actual = $observe();
+		verifyRedirect( $actual === [ 'state' => $expected ], 'Expected observation without link data: ' . $expected );
+	};
+	$state( 'no-match' );
+	verifyRedirect( $inspector->readIds === [], 'No group reads for absent claims' );
+	$central->native = [ 'Alias' => $central->pages['0:French_native'] ];
+	$central->supplemental = [ 'Target' => $central->pages['0:French_supplemental'] ];
+	$inspector->effective[101] = [ [ 'lang' => 'en', '*' => 'Alias' ], [ 'lang' => 'de', '*' => 'German' ] ];
+	verifyRedirect( $observe() === [
+		'state' => 'native',
+		'central' => [ 'pageid' => 101, 'namespace' => 0, 'title' => 'French_native' ],
+		'links' => [ [ 'lang' => 'de', '*' => 'German' ], [ 'lang' => 'fr', '*' => 'French_native' ] ],
+		'centralTitle' => 'French_native',
+	], 'Native alias precedence and exact structured automatic link data' );
+	verifyRedirect( $inspector->readIds === [ 101 ], 'Read only the selected central group' );
+	$central->native['Target'] = $central->pages['0:French_supplemental'];
+	$state( 'ambiguous-native' );
+	$central->native = [];
+	$actual = $observe();
+	verifyRedirect( $actual['state'] === 'supplemental' && $actual['central']['pageid'] === 102,
+		'Unshadowed supplemental mapping when native absent' );
+	$central->supplemental['Alias'] = $central->pages['0:French_native'];
+	$state( 'ambiguous-supplemental' );
+	$central->native = [ 'Target' => $central->pages['0:French_redirect'] ];
+	$state( 'central-redirect' );
+	$central->native = $central->supplemental = [];
+	$central->page( 104, 0, 'Target' );
+	$state( 'same-title-unregistered' );
+	$inspector->effective[104] = [ [ 'lang' => 'en', '*' => 'Another peer' ] ];
+	$state( 'same-title-conflict' );
+	$inspector->effective[104] = [ [ 'lang' => 'en', '*' => 'Target' ] ];
+	verifyRedirect( $observe()['state'] === 'same-title' && $observe()['centralTitle'] === 'Target',
+		'Observed same-title group with an existing matching claim' );
+	$central->unavailable = true;
+	$state( 'unavailable' );
+	$central->unavailable = false;
+	$local->unavailable = true;
+	$state( 'unavailable' );
+	$local->unavailable = false;
+	verifyRedirect( $inspector->inspectAutomaticMapping( $local, $central, new Title( 0, 'Alias' ) ) ===
+		[ 'state' => 'unsupported-subject' ], 'No observation for a local redirect' );
+	verifyRedirect( $inspector->inspectAutomaticMapping( $local, $central, new Title( 0, 'Missing' ) ) ===
+		[ 'state' => 'unsupported-subject' ], 'No observation for a missing local page' );
+	$stateBefore = $central->calls;
+	verifyRedirect( $inspector->inspectAutomaticMapping( $wide, $central, $subject ) ===
+		[ 'state' => 'incomplete-aliases' ] && $central->calls === $stateBefore,
+		'Truncated aliases must not become an absence claim or query the central group' );
+	$wgLanguageCode = 'fr';
+	$state( 'unsupported-subject' );
+	$wgLanguageCode = 'en';
+
+	echo "Interlanguage redirect and automatic mapping inspection smoke tests: OK\n";
 }
