@@ -124,6 +124,19 @@ namespace {
 		}
 	}
 
+	// Model the native ParserOutput append/union interface used by the
+	// production hook, instead of an untyped placeholder.
+	class OriginTestOutput {
+		public array $origin = [];
+
+		public function appendExtensionData( string $key, string $value ): void {
+			if ( $key !== \InterlanguageExtension::ORIGIN_DATA ) {
+				throw new \RuntimeException( 'Unexpected extension data key' );
+			}
+			$this->origin[$value] = true;
+		}
+	}
+
 	define( 'NS_MAIN', 0 );
 	require_once dirname( __DIR__ ) . '/InterlanguageExtension.php';
 
@@ -141,7 +154,13 @@ namespace {
 	// First parse (primary), then read (replica).
 	$extension = new \InterlanguageExtension();
 	$title = Title::newFromText( 'Sample page' );
-	$extension->onContentAlterParserOutput( null, $title, new \stdClass() );
+	$output = new OriginTestOutput();
+	$extension->onContentAlterParserOutput( null, $title, $output );
+	assertInterlanguageDatabase(
+		count( $output->origin ) === 1 &&
+			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
+		'The actual automatic producer records its observed absence'
+	);
 	assertInterlanguageDatabase(
 		$provider->primaryRequests === 1,
 		'Parsing must acquire a primary database connection'
@@ -161,7 +180,13 @@ namespace {
 	$extension = new \InterlanguageExtension();
 	$extension->getLinksFromDB( 'Sample page' );
 	$primaryBefore = $provider->primaryRequests;
-	$extension->onContentAlterParserOutput( null, $title, new \stdClass() );
+	$output = new OriginTestOutput();
+	$extension->onContentAlterParserOutput( null, $title, $output );
+	assertInterlanguageDatabase(
+		count( $output->origin ) === 1 &&
+			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
+		'The actual automatic producer records its observed absence'
+	);
 	assertInterlanguageDatabase(
 		$provider->primaryRequests === $primaryBefore + 1,
 		'Parsing after a read must not reuse the replica for writes'
