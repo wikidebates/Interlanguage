@@ -1,0 +1,270 @@
+<?php
+/** Isolated contract checks. Native integration is a separate gate. */
+namespace MediaWiki\WikiMap {
+	class WikiMap {
+		public static string $wiki = 'centralWiki';
+		public static function getCurrentWikiId(): string { return self::$wiki; }
+	}
+}
+namespace MediaWiki\Title {
+	class Title {
+		public function __construct( public int $ns, public string $key, public string $fragment = '' ) {}
+		public static function makeTitleSafe( $ns, $title ): self { return new self( $ns, $title ); }
+		public function canExist(): bool { return $this->key !== ''; }
+		public function isExternal(): bool { return false; }
+		public function getFragment(): string { return $this->fragment; }
+		public function getNamespace(): int { return $this->ns; }
+		public function getDBkey(): string { return $this->key; }
+		public function equals( self $other ): bool {
+			return $this->ns === $other->ns && $this->key === $other->key && $this->fragment === $other->fragment;
+		}
+	}
+}
+namespace MediaWiki\Parser {
+	class ParserOutput {
+		public ?int $rev = null;
+		public ?string $render = null;
+		public bool $cacheable = true;
+		public function __construct( public array $links ) {}
+		public function getCacheRevisionId(): ?int { return $this->rev; }
+		public function getRenderId(): ?string { return $this->render; }
+		public function isCacheable(): bool { return $this->cacheable; }
+		public function getLanguageLinks(): array { return $this->links; }
+	}
+}
+namespace MediaWiki\Revision {
+	class RevisionRecord {
+		public int $visibility = 0;
+		public $wiki = false;
+		public function __construct( public int $id, public int $pageid, public $page ) {}
+		public function getId(): int { return $this->id; }
+		public function getPageId(): int { return $this->pageid; }
+		public function getPage() { return $this->page; }
+		public function getVisibility(): int { return $this->visibility; }
+		public function getWikiId() { return $this->wiki; }
+	}
+	class RenderedRevision {
+		public bool $interface = false;
+		public function __construct( public RevisionRecord $revision ) {}
+		public function getRevision(): RevisionRecord { return $this->revision; }
+		public function getOptions(): self { return $this; }
+		public function getInterfaceMessage(): bool { return $this->interface; }
+		// Any attempt to materialize another ParserOutput fails the test.
+		public function getRevisionParserOutput(): never {
+			throw new \LogicException( 'Lazy rendering forbidden' );
+		}
+	}
+}
+namespace MediaWiki\Deferred\LinksUpdate {
+	class LinksUpdate {
+		public $revision = null;
+		public function __construct( public $title, public $output, public int $id ) {}
+		public function getPageId(): int { return $this->id; }
+		public function getTitle() { return $this->title; }
+		public function getParserOutput() { return $this->output; }
+		public function getRevisionRecord() { return $this->revision; }
+	}
+	class LinksDeletionUpdate extends LinksUpdate {}
+}
+namespace Wikimedia\Rdbms {
+	class ILoadBalancer {
+		public const DB_PRIMARY = -1;
+	}
+}
+namespace MediaWiki\Permissions {
+	class PermissionManager {
+		public const RIGOR_SECURE = 'secure';
+		public bool $allowed = true;
+		public $during = null;
+		public int $checks = 0;
+		public function userCan( $action, $user, $title, $rigor ): bool {
+			if ( $action !== 'read' || $user !== 'anonymous' || $rigor !== self::RIGOR_SECURE ) {
+				throw new \LogicException( 'Wrong permission context' );
+			}
+			$this->checks++;
+			if ( $this->during !== null ) { ( $this->during )(); }
+			return $this->allowed;
+		}
+	}
+}
+namespace MediaWiki {
+	class NativeWitnessDB {
+		public string $domain = 'centralWiki';
+		public int $role = -1;
+		public int $revision = 7;
+		public int $visibility = 0;
+		public int $redirect = 0;
+		public string $touched = '20261215010000';
+		public array $links = [ 'en:English:Subject', 'de:Deutsches Thema' ];
+		public bool $supplemental = false;
+		public bool $fail = false;
+		public int $samples = 0;
+		public function getDomainID(): string { return $this->domain; }
+		public function getReferenceRole(): int { return $this->role; }
+		public function selectRow( $tables, $fields, $conds, $caller, $opts, $join ) {
+			$this->samples++;
+			if ( $this->fail ) { throw new \RuntimeException( 'DB unavailable' ); }
+			if ( $conds['p.page_id'] !== 4 || $conds['p.page_namespace'] !== 0 ||
+				$conds['p.page_title'] !== 'Central' || $conds['p.page_latest'] !== $this->revision ) {
+				return false;
+			}
+			return (object)[ 'page_id' => 4, 'page_latest' => $this->revision,
+				'page_touched' => $this->touched, 'page_is_redirect' => $this->redirect,
+				'rev_deleted' => $this->visibility ];
+		}
+		public function select( $table, $fields, $conds, $caller, $opts ): array {
+			if ( $table !== 'langlinks' || $conds !== [ 'll_from' => 4 ] || $opts !== [ 'LIMIT' => 129 ] ) {
+				throw new \LogicException( 'Wrong native row query' );
+			}
+			return array_map( static function ( $link ) {
+				[ $lang, $title ] = explode( ':', $link, 2 );
+				return (object)[ 'll_lang' => $lang, 'll_title' => $title ];
+			}, $this->links );
+		}
+		public function selectField( $table, $field, $conds, $caller ) {
+			if ( $table !== 'interlanguage_links' || $field !== 'ill_from' || $conds !== [ 'ill_from' => 4 ] ) {
+				throw new \LogicException( 'Wrong supplemental query' );
+			}
+			return $this->supplemental ? '4' : false;
+		}
+	}
+	class MediaWikiServices {
+		public static ?self $instance = null;
+		public NativeWitnessDB $db;
+		public \MediaWiki\Permissions\PermissionManager $permissions;
+		public function __construct() {
+			$this->db = new NativeWitnessDB();
+			$this->permissions = new \MediaWiki\Permissions\PermissionManager();
+		}
+		public static function getInstance(): self { return self::$instance ??= new self(); }
+		public function getConnectionProvider(): self { return $this; }
+		public function getPrimaryDatabase(): NativeWitnessDB { return $this->db; }
+		public function getPermissionManager() { return $this->permissions; }
+		public function getUserFactory(): self { return $this; }
+		public function newAnonymous(): string { return 'anonymous'; }
+	}
+}
+namespace {
+	use MediaWiki\Deferred\LinksUpdate\LinksDeletionUpdate;
+	use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
+	use MediaWiki\MediaWikiServices;
+	use MediaWiki\Parser\ParserOutput;
+	use MediaWiki\Revision\RenderedRevision;
+	use MediaWiki\Revision\RevisionRecord;
+	use MediaWiki\Title\Title;
+	use MediaWiki\WikiMap\WikiMap;
+
+	require_once dirname( __DIR__ ) . '/InterlanguageNativeMappingWitness.php';
+
+	function checkNativeWitness( bool $ok, string $label ): void {
+		if ( !$ok ) { throw new \RuntimeException( $label ); }
+	}
+	$title = new Title( 0, 'Central' );
+	$page = new class {
+		public function getWikiId() { return false; }
+		public function getId(): int { return 4; }
+		public function getNamespace(): int { return 0; }
+		public function getDBkey(): string { return 'Central'; }
+	};
+	$revision = new RevisionRecord( 7, 4, $page );
+	$rendered = new RenderedRevision( $revision );
+	$output = new ParserOutput( [ 'de:Deutsches Thema', 'en:English:Subject' ] );
+	$update = new LinksUpdate( $title, $output, 4 );
+	$capture = static fn ( $updates = null, $po = null ) =>
+		InterlanguageNativeMappingWitness::capture( $title, $rendered, $po ?? $output, $updates ?? [ $update ] );
+	$witness = $capture();
+	checkNativeWitness( $witness !== null && $witness['revision'] === 7 &&
+		$witness['cache_revision'] === null && $witness['render_id'] === null, 'Actual producer before cache publication' );
+	$observe = static fn ( $w = null ) => InterlanguageNativeMappingWitness::observesCurrentNativeRows( $w ?? $witness );
+	$services = MediaWikiServices::getInstance();
+	$db = $services->db;
+	$permissions = $services->permissions;
+	checkNativeWitness( $observe() && $db->samples === 2 && $permissions->checks === 1, 'Two source observations around local permission' );
+	checkNativeWitness( $capture( [ $update, $update ] ) === null, 'Ambiguous update' );
+	checkNativeWitness( $capture( [] ) === null, 'No update' );
+	checkNativeWitness( $capture( [ new LinksDeletionUpdate( $title, $output, 4 ) ] ) === null, 'Deletion update' );
+	checkNativeWitness( $capture( [ new LinksUpdate( $title, $output, 5 ) ] ) === null, 'Wrong page ID' );
+	checkNativeWitness( $capture( [ new LinksUpdate( new Title( 0, 'Other' ), $output, 4 ) ] ) === null, 'Wrong title' );
+	checkNativeWitness( $capture( [ $update ], clone $output ) === null, 'Not exact materialized output' );
+	$output->rev = 6;
+	checkNativeWitness( $capture() === null, 'Contradictory cache revision' );
+	$output->rev = 7;
+	$output->render = 'native-render-id';
+	checkNativeWitness( $capture()['render_id'] === 'native-render-id', 'Existing cache identity retained' );
+	$update->revision = new RevisionRecord( 6, 4, $page );
+	checkNativeWitness( $capture() === null, 'Contradictory LinksUpdate revision' );
+	$update->revision = null;
+	$revision->visibility = 1;
+	checkNativeWitness( $capture() === null, 'Hidden original producer' );
+	$revision->visibility = 0;
+	$revision->wiki = 'foreignWiki';
+	checkNativeWitness( $capture() === null, 'Foreign producer' );
+	$revision->wiki = false;
+	$rendered->interface = true;
+	checkNativeWitness( $capture() === null, 'Interface parse' );
+	$rendered->interface = false;
+	$output->cacheable = false;
+	checkNativeWitness( $capture() === null, 'Uncacheable output' );
+	$output->cacheable = true;
+	$links = $output->links;
+	foreach ( [
+		[ 'en:First', 'en:Second' ], [ 'en:' ], [ 'bad language:Topic' ],
+		[ 'en:' . str_repeat( 'x', 256 ) ], array_fill( 0, 129, 'en:Topic' ),
+		[ 'en:Bad' . "\x00" ], [ 'en:' . "\xff" ],
+	] as $bad ) {
+		$output->links = $bad;
+		checkNativeWitness( $capture() === null, 'Reject invalid native group' );
+	}
+	$output->links = $links;
+	$db->revision = 8;
+	checkNativeWitness( !$observe(), 'Old producer refused even if native rows match' );
+	$db->revision = 7;
+	$db->visibility = 1;
+	checkNativeWitness( !$observe(), 'Historical producer no longer public' );
+	$db->visibility = 0;
+	$db->redirect = 1;
+	checkNativeWitness( !$observe(), 'Redirect refused' );
+	$db->redirect = 0;
+	$db->links = [ 'en:English:Subject', 'de:Deutsches_Thema' ];
+	checkNativeWitness( !$observe(), 'Exact row bytes, not title normalization' );
+	$db->links = $links;
+	$db->supplemental = true;
+	checkNativeWitness( !$observe(), 'Supplemental group outside this native scope' );
+	$db->supplemental = false;
+	$permissions->allowed = false;
+	checkNativeWitness( !$observe(), 'Permission denied with unchanged rows' );
+	$permissions->allowed = true;
+	foreach ( [
+		static function () use ( $db ) { $db->revision = 8; },
+		static function () use ( $db ) { $db->visibility = 1; },
+		static function () use ( $db ) { $db->links = [ 'en:Other' ]; },
+		static function () use ( $db ) { $db->touched = '20261215010001'; },
+		static function () use ( $db ) { $db->supplemental = true; },
+	] as $mutate ) {
+		$permissions->during = $mutate;
+		checkNativeWitness( !$observe(), 'Change around permission observation' );
+		$db->revision = 7;
+		$db->visibility = 0;
+		$db->links = $links;
+		$db->touched = '20261215010000';
+		$db->supplemental = false;
+	}
+	$permissions->during = null;
+	$db->role = 0;
+	checkNativeWitness( !$observe(), 'Replica refused' );
+	$db->role = -1;
+	$db->domain = 'otherWiki';
+	checkNativeWitness( !$observe(), 'Wrong database domain' );
+	$db->domain = 'centralWiki';
+	WikiMap::$wiki = 'otherWiki';
+	checkNativeWitness( !$observe(), 'Wrong runtime wiki' );
+	WikiMap::$wiki = 'centralWiki';
+	$db->fail = true;
+	checkNativeWitness( !$observe(), 'Unavailable database' );
+	$db->fail = false;
+	$wrong = $witness;
+	$wrong['native_sha256'] = str_repeat( '0', 64 );
+	checkNativeWitness( !$observe( $wrong ), 'Wrong binding' );
+	checkNativeWitness( $observe(), 'Original observation restored' );
+	echo "INTERLANGUAGE_NATIVE_PRODUCER_WITNESS=PASS\n";
+}
