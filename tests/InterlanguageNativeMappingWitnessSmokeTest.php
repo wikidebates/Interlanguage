@@ -67,6 +67,7 @@ namespace MediaWiki\Deferred\LinksUpdate {
 	class LinksDeletionUpdate extends LinksUpdate {}
 }
 namespace Wikimedia\Rdbms {
+	interface IDatabase {}
 	class ILoadBalancer {
 		public const DB_PRIMARY = -1;
 	}
@@ -88,7 +89,7 @@ namespace MediaWiki\Permissions {
 	}
 }
 namespace MediaWiki {
-	class NativeWitnessDB {
+	class NativeWitnessDB implements \Wikimedia\Rdbms\IDatabase {
 		public string $domain = 'centralWiki';
 		public int $role = -1;
 		public int $revision = 7;
@@ -99,9 +100,35 @@ namespace MediaWiki {
 		public bool $supplemental = false;
 		public bool $fail = false;
 		public int $samples = 0;
+		public array $register = [];
+		private int $affected = 0;
 		public function getDomainID(): string { return $this->domain; }
 		public function getReferenceRole(): int { return $this->role; }
-		public function selectRow( $tables, $fields, $conds, $caller, $opts, $join ) {
+		public function upsert( $table, $rows, $unique, $set, $caller ): void {
+			if ( $this->fail || $table !== 'interlanguage_native_witness' || $unique !== [ 'inw_page' ] ||
+				count( $rows ) !== 1 || $rows[0] !== [ 'inw_page' => $rows[0]['inw_page'] ] + $set ) {
+				throw new \RuntimeException( 'Invalid register write' );
+			}
+			$this->register[$rows[0]['inw_page']] = $rows[0];
+		}
+		public function update( $table, $set, $conds, $caller ): void {
+			$this->affected = 0;
+			if ( $this->fail || $table !== 'interlanguage_native_witness' ) {
+				throw new \RuntimeException( 'Invalid register update' );
+			}
+			$row = $this->register[$conds['inw_page']] ?? null;
+			if ( $row !== null && array_intersect_key( $row, $conds ) === $conds ) {
+				$this->register[$conds['inw_page']] = array_replace( $row, $set );
+				$this->affected = 1;
+			}
+		}
+		public function affectedRows(): int { return $this->affected; }
+		public function selectRow( $tables, $fields, $conds, $caller, $opts = [], $join = [] ) {
+			if ( $tables === 'interlanguage_native_witness' ) {
+				if ( $this->fail ) { throw new \RuntimeException( 'Register unavailable' ); }
+				$row = $this->register[$conds['inw_page']] ?? null;
+				return $row === null ? false : (object)$row;
+			}
 			$this->samples++;
 			if ( $this->fail ) { throw new \RuntimeException( 'DB unavailable' ); }
 			if ( $conds['p.page_id'] !== 4 || $conds['p.page_namespace'] !== 0 ||
@@ -155,6 +182,7 @@ namespace {
 	use MediaWiki\WikiMap\WikiMap;
 
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeMappingWitness.php';
+	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessStore.php';
 
 	function checkNativeWitness( bool $ok, string $label ): void {
 		if ( !$ok ) { throw new \RuntimeException( $label ); }
@@ -267,4 +295,52 @@ namespace {
 	checkNativeWitness( !$observe( $wrong ), 'Wrong binding' );
 	checkNativeWitness( $observe(), 'Original observation restored' );
 	echo "INTERLANGUAGE_NATIVE_PRODUCER_WITNESS=PASS\n";
+
+	// Private register: no callback or storage is wired to runtime hooks.
+	$store = InterlanguageNativeWitnessStore::class;
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Absent register entry' );
+	$first = $store::begin( 4, $witness );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Pending generation refuses' );
+	checkNativeWitness( $store::complete( 4, $first ), 'Matching completion' );
+	checkNativeWitness( $store::readObserved( 4 ) === $witness, 'Committed observation' );
+	checkNativeWitness( !$store::complete( 4, $first ), 'Duplicate completion refuses' );
+	$second = $store::begin( 4, $witness );
+	$third = $store::begin( 4, $witness );
+	checkNativeWitness( $first !== $second && $second !== $third, 'Independent generations for identical producer' );
+	checkNativeWitness( !$store::complete( 4, $second ), 'Stale completion cannot publish' );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Still pending after stale completion' );
+	checkNativeWitness( $store::complete( 4, $third ), 'Current generation completes' );
+	$permissions->allowed = false;
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Committed row does not bypass permission' );
+	$permissions->allowed = true;
+	$null = $store::begin( 4, null );
+	checkNativeWitness( !$store::complete( 4, $null ) && $store::readObserved( 4 ) === null,
+		'Unwitnessed update invalidates previous observation' );
+	$wrong = $store::begin( 4, array_replace( $witness, [ 'pageid' => 5 ] ) );
+	checkNativeWitness( !$store::complete( 4, $wrong ), 'Wrong subject cannot publish' );
+	$pending = $store::begin( 4, $witness );
+	$permissions->during = static function () use ( $store, $witness, $permissions ) {
+		$permissions->during = null;
+		$store::begin( 4, $witness );
+	};
+	checkNativeWitness( !$store::complete( 4, $pending ), 'CAS refuses generation replaced during observation' );
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Concurrent replacement remains pending' );
+	$last = $store::begin( 4, $witness );
+	checkNativeWitness( $store::complete( 4, $last ), 'Restore committed observation' );
+	$permissions->during = static function () use ( $store, $permissions ) {
+		$permissions->during = null;
+		$store::begin( 4, null );
+	};
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Read refuses generation changed during observation' );
+	$last = $store::begin( 4, $witness );
+	checkNativeWitness( $store::complete( 4, $last ), 'Restore for corruption check' );
+	$db->register[4]['inw_payload'] = '{';
+	checkNativeWitness( $store::readObserved( 4 ) === null, 'Corrupt payload refuses' );
+	$db->fail = true;
+	checkNativeWitness( $store::readObserved( 4 ) === null && !$store::complete( 4, $last ), 'Unavailable register refuses' );
+	$threw = false;
+	try { $store::begin( 4, $witness ); } catch ( \RuntimeException $error ) { $threw = true; }
+	checkNativeWitness( $threw, 'Failed invalidation must propagate to writer' );
+	$db->fail = false;
+	echo "INTERLANGUAGE_NATIVE_WITNESS_REGISTER=PASS\n";
 }

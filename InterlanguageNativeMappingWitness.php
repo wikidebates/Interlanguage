@@ -137,7 +137,8 @@ final class InterlanguageNativeMappingWitness {
 		}
 	}
 
-	private static function valid( array $witness, string $wiki ): bool {
+	/** Internal structural validation; does not establish provenance or visibility. */
+	public static function isValidForWiki( array $witness, string $wiki ): bool {
 		return count( $witness ) === 9 &&
 			( $witness['version'] ?? null ) === self::VERSION &&
 			( $witness['wiki'] ?? null ) === $wiki && $wiki !== '' &&
@@ -169,7 +170,7 @@ final class InterlanguageNativeMappingWitness {
 	public static function observesCurrentNativeRows( array $witness ): bool {
 		try {
 			$wiki = WikiMap::getCurrentWikiId();
-			if ( !self::valid( $witness, $wiki ) ) {
+			if ( !self::isValidForWiki( $witness, $wiki ) ) {
 				return false;
 			}
 			$title = Title::makeTitleSafe( $witness['namespace'], $witness['title'] );
