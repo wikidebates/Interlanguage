@@ -2,6 +2,7 @@
 
 use MediaWiki\MediaWikiServices;
 use MediaWiki\Permissions\PermissionManager;
+use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\Title\Title;
 use MediaWiki\WikiMap\WikiMap;
 use Wikimedia\Rdbms\IDatabase;
@@ -30,11 +31,19 @@ final class InterlanguageDirectPairObservation {
 
 	/** Source runtime only, after the native register has been observed. */
 	public static function source( int $pageid, string $peerLanguage, string $peerTitle ): ?array {
-		global $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
+		global $wgLanguageCode, $wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
 		try {
 			$wiki = WikiMap::getCurrentWikiId();
-			if ( !self::text( $wiki ) || !self::language( $wgLanguageCode ) ||
-				$wgLanguageCode !== rtrim( (string)$wgInterlanguageExtensionInterwiki, ':' ) ||
+			// The modern central extension is registered by wfLoadExtension.
+			// The legacy dependent bootstrap defines the remote DB and prefix;
+			// these globals need not exist in the actual central runtime.
+			// Refuse a mixed or dependent configuration rather than invent a
+			// central role from the absence of one setting.
+			if ( !ExtensionRegistry::getInstance()->isLoaded( 'Interlanguage' ) ||
+				!self::text( $wiki ) || !self::language( $wgLanguageCode ) ||
+				( !in_array( $wgInterlanguageExtensionDB, [ null, false, '', $wiki ], true ) ) ||
+				( !in_array( $wgInterlanguageExtensionInterwiki,
+					[ null, false, '', $wgLanguageCode . ':' ], true ) ) ||
 				!self::language( $peerLanguage ) || $peerLanguage === $wgLanguageCode ||
 				!self::text( $peerTitle ) ) {
 				return null;
@@ -56,7 +65,9 @@ final class InterlanguageDirectPairObservation {
 
 	private static function matchesContext( array $source, Title $title ): bool {
 		global $wgLanguageCode, $wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
-		return count( $source ) === 8 && ( $source['version'] ?? null ) === self::VERSION &&
+		// The modern central and legacy dependent bootstraps are distinct.
+		return !ExtensionRegistry::getInstance()->isLoaded( 'Interlanguage' ) &&
+			count( $source ) === 8 && ( $source['version'] ?? null ) === self::VERSION &&
 			self::text( $source['wiki'] ?? null ) && $source['wiki'] === $wgInterlanguageExtensionDB &&
 			$source['wiki'] !== WikiMap::getCurrentWikiId() &&
 			self::language( $source['language'] ?? null ) &&

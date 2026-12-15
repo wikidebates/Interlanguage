@@ -6,6 +6,15 @@ namespace MediaWiki\WikiMap {
 		public static function getCurrentWikiId(): string { return self::$wiki; }
 	}
 }
+namespace MediaWiki\Registration {
+	class ExtensionRegistry {
+		public static bool $central = true;
+		public static function getInstance(): self { return new self(); }
+		public function isLoaded( string $name ): bool {
+			return $name === 'Interlanguage' && self::$central;
+		}
+	}
+}
 namespace MediaWiki\Title {
 	class Title {
 		public function __construct( public int $ns, public string $key, public string $fragment = '' ) {}
@@ -508,8 +517,8 @@ namespace {
 	// neither the private source manifest nor the register generation.
 	$pair = InterlanguageDirectPairObservation::class;
 	$wgLanguageCode = 'fr';
-	$wgInterlanguageExtensionInterwiki = 'fr:';
-	$wgInterlanguageExtensionDB = 'centralWiki';
+	// Real central registration does not define the dependent settings.
+	unset( $wgInterlanguageExtensionInterwiki, $wgInterlanguageExtensionDB );
 	checkNativeWitness( $pair::source( 4, 'en', 'English:Subject' ) === null,
 		'Multiple native links are outside the direct pair scope' );
 	$output->links = [ 'en:Peer' ];
@@ -525,6 +534,12 @@ namespace {
 	], 'Minimal source observation, no private fields' );
 	checkNativeWitness( $pair::source( 4, 'en', 'Other' ) === null &&
 		$pair::source( 4, 'de', 'Peer' ) === null, 'Wrong exact pair refused' );
+	$wgInterlanguageExtensionDB = 'foreignWiki';
+	checkNativeWitness( $pair::source( 4, 'en', 'Peer' ) === null, 'Mixed central/dependent configuration refused' );
+	unset( $wgInterlanguageExtensionDB );
+	\MediaWiki\Registration\ExtensionRegistry::$central = false;
+	checkNativeWitness( $pair::source( 4, 'en', 'Peer' ) === null, 'Unregistered central role refused' );
+	\MediaWiki\Registration\ExtensionRegistry::$central = true;
 	FileTransclusionWitness::$public = false;
 	checkNativeWitness( $pair::source( 4, 'en', 'Peer' ) === null, 'Source dependency revoked' );
 	FileTransclusionWitness::$public = true;
@@ -535,6 +550,9 @@ namespace {
 	$services->db = $local;
 	$services->central = $central;
 	WikiMap::$wiki = 'dependentWiki';
+	\MediaWiki\Registration\ExtensionRegistry::$central = false;
+	$wgInterlanguageExtensionDB = 'centralWiki';
+	$wgInterlanguageExtensionInterwiki = 'fr:';
 	$wgLanguageCode = 'en';
 	$peer = new Title( 0, 'Peer' );
 	InterlanguageExtension::$mapping = [
@@ -542,6 +560,9 @@ namespace {
 		'links' => [ [ 'lang' => 'fr', '*' => 'Central' ] ], 'centralTitle' => 'Central',
 	];
 	$match = static fn () => $pair::dependent( $source, $peer );
+	\MediaWiki\Registration\ExtensionRegistry::$central = true;
+	checkNativeWitness( $match() === null, 'Mixed dependent/central registration refused' );
+	\MediaWiki\Registration\ExtensionRegistry::$central = false;
 	checkNativeWitness( $match() === [
 		'wiki' => 'dependentWiki', 'pageid' => 19, 'revision' => 20,
 		'namespace' => 0, 'title' => 'Peer', 'source' => $source,

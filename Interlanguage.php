@@ -43,6 +43,9 @@ $wgMessagesDirs['Interlanguage'] = __DIR__ . '/i18n/interlanguage';
 $wgExtensionMessagesFiles['InterlanguageMagic'] = dirname(__FILE__) . '/Interlanguage.i18n.magic.php';
 $wgAutoloadClasses['InterlanguageExtension'] = dirname(__FILE__) . '/InterlanguageExtension.php';
 $wgAutoloadClasses['InterlanguageDependentLifecycle'] = __DIR__ . '/InterlanguageDependentLifecycle.php';
+// Only the shared observation primitives, not the source-private register.
+$wgAutoloadClasses['InterlanguageNativeMappingWitness'] = __DIR__ . '/InterlanguageNativeMappingWitness.php';
+$wgAutoloadClasses['InterlanguageDirectPairObservation'] = __DIR__ . '/InterlanguageDirectPairObservation.php';
 $wgAutoloadLocalClasses['ApiQueryLangLinks'] = dirname(__FILE__) . '/api/ApiQueryLangLinks.php';
 $wgAutoloadClasses['InterlanguageEffectiveLangLinks'] = __DIR__ . '/api/InterlanguageEffectiveLangLinks.php';
 $wgAutoloadClasses['InterlanguageCentralExtensionPurgeJob'] = __DIR__ . '/InterlanguageCentralExtensionPurgeJob.php';
