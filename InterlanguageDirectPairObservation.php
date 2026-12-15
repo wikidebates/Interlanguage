@@ -1,6 +1,7 @@
 <?php
 
 use MediaWiki\MediaWikiServices;
+use MediaWiki\Parser\ParserOutput;
 use MediaWiki\Permissions\PermissionManager;
 use MediaWiki\Registration\ExtensionRegistry;
 use MediaWiki\Title\Title;
@@ -79,6 +80,54 @@ final class InterlanguageDirectPairObservation {
 			self::text( $source['title'] ?? null ) && self::text( $source['peer_title'] ?? null ) &&
 			$title->canExist() && !$title->isExternal() && $title->getFragment() === '' &&
 			$title->getNamespace() === NS_MAIN && $source['peer_title'] === $title->getText();
+	}
+
+	/**
+	 * Compare the exact original dependent ParserOutput UI producer with a
+	 * separately obtained direct-pair observation. No SQL, mutation, parser
+	 * invocation, permission decision or replay authority. This is only
+	 * projection correspondence: the original automatic marker never
+	 * recorded the foreign revision, so equal UI does NOT prove that revision
+	 * was observed during rendering. The caller must independently verify
+	 * current source/target provenance, permissions, both leases, all local
+	 * historical sources and the final HTML/SEO boundary.
+	 *
+	 * @internal
+	 */
+	public static function matchesOriginalProjection( ParserOutput $output, Title $title, array $observation ): bool {
+		global $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
+		try {
+			$source = $observation['source'] ?? null;
+			if ( count( $observation ) !== 6 || !is_array( $source ) ||
+				!self::matchesContext( $source, $title ) ||
+				( $observation['wiki'] ?? null ) !== WikiMap::getCurrentWikiId() ||
+				( $observation['namespace'] ?? null ) !== NS_MAIN ||
+				( $observation['title'] ?? null ) !== $title->getDBkey() ||
+				!is_int( $observation['pageid'] ?? null ) || $observation['pageid'] <= 0 ||
+				!is_int( $observation['revision'] ?? null ) || $observation['revision'] <= 0 ||
+				!$output->isCacheable() || $output->getCacheRevisionId() !== $observation['revision'] ||
+				InterlanguageExtension::inspectOriginalAutomaticOutput( $output, $title ) !== 'native' ) {
+				return false;
+			}
+
+			// Compare the exact data emitted by recordAutomaticOrigin for
+			// this positive native pair, not a later page_props lookup.
+			$data = [
+				'central' => [ $source['pageid'], NS_MAIN, $source['title'] ],
+				'links' => [ [ 'lang' => $source['language'], '*' => $source['title'] ] ],
+				'centralTitle' => $source['title'],
+			];
+			$marker = 'automatic:native:' . hash( 'sha256', serialize( [
+				$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
+				NS_MAIN, $title->getDBkey(), 'native', $data,
+			] ) );
+			$properties = $output->getPageProperties();
+			return $output->getExtensionData( InterlanguageExtension::ORIGIN_DATA ) === [ $marker => true ] &&
+				( $properties['wikirouge-langlinks'] ?? null ) === serialize( $data['links'] ) &&
+				( $properties['interlanguage_pages'] ?? null ) === serialize( [ $data['centralTitle'] => true ] );
+		} catch ( \Throwable $error ) {
+			return false;
+		}
 	}
 
 	private static function fresh( IDatabase $db, string $wiki ): bool {
