@@ -54,6 +54,13 @@ final class InterlanguageNativeMappingWitness {
 		return hash( 'sha256', json_encode( $map, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE ) );
 	}
 
+	/** Exact single native link, not an inference from the effective UI. */
+	public static function matchesOnlyNativeLink( array $witness, string $language, string $target ): bool {
+		$digest = self::digest( [ $language . ':' . $target ] );
+		return self::isValidForWiki( $witness, WikiMap::getCurrentWikiId() ) &&
+			$digest !== null && hash_equals( $witness['native_sha256'], $digest );
+	}
+
 	private static function local( $wiki, string $expected ): bool {
 		return $wiki === false || $wiki === $expected;
 	}

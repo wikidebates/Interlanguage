@@ -15,6 +15,7 @@ namespace MediaWiki\Title {
 		public function getFragment(): string { return $this->fragment; }
 		public function getNamespace(): int { return $this->ns; }
 		public function getDBkey(): string { return $this->key; }
+		public function getText(): string { return str_replace( '_', ' ', $this->key ); }
 		public function equals( self $other ): bool {
 			return $this->ns === $other->ns && $this->key === $other->key && $this->fragment === $other->fragment;
 		}
@@ -176,6 +177,21 @@ namespace MediaWiki {
 				$row = $this->register[$conds['inw_page']] ?? null;
 				return $row === null ? false : (object)$row;
 			}
+			if ( $tables === 'page' ) {
+				if ( $this->fail || $conds !== [ 'page_id' => 4, 'page_latest' => $this->revision,
+					'page_namespace' => 0, 'page_title' => 'Central', 'page_is_redirect' => 0 ] || $this->redirect ) {
+					return false;
+				}
+				return (object)[ 'page_id' => 4, 'page_latest' => $this->revision, 'page_touched' => $this->touched ];
+			}
+			if ( $this->domain === 'dependentWiki' ) {
+				if ( $this->fail || $conds !== [ 'p.page_namespace' => 0, 'p.page_title' => 'Peer' ] ) {
+					return false;
+				}
+				return (object)[ 'page_id' => 19, 'page_latest' => $this->revision,
+					'page_touched' => $this->touched, 'page_is_redirect' => $this->redirect,
+					'rev_deleted' => $this->visibility ];
+			}
 			$this->samples++;
 			if ( $this->fail ) { throw new \RuntimeException( 'DB unavailable' ); }
 			if ( $conds['p.page_id'] !== 4 || $conds['p.page_namespace'] !== 0 ||
@@ -187,13 +203,13 @@ namespace MediaWiki {
 				'rev_deleted' => $this->visibility ];
 		}
 		public function select( $table, $fields, $conds, $caller, $opts ): array {
-			if ( $table !== 'langlinks' || $conds !== [ 'll_from' => 4 ] || $opts !== [ 'LIMIT' => 129 ] ) {
+			if ( $table !== 'langlinks' || $conds !== [ 'll_from' => 4 ] || !in_array( $opts, [ [ 'LIMIT' => 129 ], [ 'LIMIT' => 2 ] ], true ) ) {
 				throw new \LogicException( 'Wrong native row query' );
 			}
 			return array_map( static function ( $link ) {
 				[ $lang, $title ] = explode( ':', $link, 2 );
 				return (object)[ 'll_lang' => $lang, 'll_title' => $title ];
-			}, $this->links );
+			}, array_slice( $this->links, 0, $opts['LIMIT'] ) );
 		}
 		public function selectField( $table, $field, $conds, $caller ) {
 			if ( $table !== 'interlanguage_links' || $field !== 'ill_from' || $conds !== [ 'ill_from' => 4 ] ) {
@@ -208,6 +224,7 @@ namespace MediaWiki {
 		public int $writerRequests = 0;
 		public int $observationRequests = 0;
 		public ?NativeWitnessDB $writer = null;
+		public ?NativeWitnessDB $central = null;
 		public \MediaWiki\Permissions\PermissionManager $permissions;
 		public function __construct() {
 			$this->db = new NativeWitnessDB();
@@ -222,11 +239,11 @@ namespace MediaWiki {
 		public function getDBLoadBalancer(): self { return $this; }
 		public function getConnection( $role, $groups, $wiki, $flags ): NativeWitnessDB {
 			if ( $role !== \Wikimedia\Rdbms\ILoadBalancer::DB_PRIMARY || $groups !== [] ||
-				$wiki !== false || $flags !== \Wikimedia\Rdbms\ILoadBalancer::CONN_TRX_AUTOCOMMIT ) {
+				( $wiki !== false && $wiki !== 'centralWiki' ) || $flags !== \Wikimedia\Rdbms\ILoadBalancer::CONN_TRX_AUTOCOMMIT ) {
 				throw new \LogicException( 'Observation did not request independent primary autocommit' );
 			}
 			$this->observationRequests++;
-			return $this->db;
+			return $wiki === false ? $this->db : $this->central;
 		}
 		public function getPermissionManager() { return $this->permissions; }
 		public function getUserFactory(): self { return $this; }
@@ -246,6 +263,14 @@ namespace {
 
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeMappingWitness.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessStore.php';
+	require_once dirname( __DIR__ ) . '/InterlanguageDirectPairObservation.php';
+	define( 'NS_MAIN', 0 );
+	class InterlanguageExtension {
+		public static array $mapping = [];
+		public function inspectAutomaticMapping( $local, $central, Title $title ): array {
+			return self::$mapping;
+		}
+	}
 
 	function checkNativeWitness( bool $ok, string $label ): void {
 		if ( !$ok ) { throw new \RuntimeException( $label ); }
@@ -478,4 +503,75 @@ namespace {
 	checkNativeWitness( FileTransclusionWitness::$captures === $captures &&
 		FileTransclusionWitness::$observed === $sources, 'Read path never recaptures source manifest' );
 	echo "INTERLANGUAGE_NATIVE_HISTORICAL_SOURCES=PASS\n";
+
+	// Deliberately narrow direct pair. The source observation contains
+	// neither the private source manifest nor the register generation.
+	$pair = InterlanguageDirectPairObservation::class;
+	$wgLanguageCode = 'fr';
+	$wgInterlanguageExtensionInterwiki = 'fr:';
+	$wgInterlanguageExtensionDB = 'centralWiki';
+	checkNativeWitness( $pair::source( 4, 'en', 'English:Subject' ) === null,
+		'Multiple native links are outside the direct pair scope' );
+	$output->links = [ 'en:Peer' ];
+	$db->links = [ 'en:Peer' ];
+	$one = $capture();
+	$token = $store::begin( 4, $one );
+	checkNativeWitness( $store::complete( 4, $token ), 'Commit direct producer' );
+	$source = $pair::source( 4, 'en', 'Peer' );
+	checkNativeWitness( $source === [
+		'version' => 1, 'wiki' => 'centralWiki', 'language' => 'fr',
+		'pageid' => 4, 'revision' => 7, 'title' => 'Central',
+		'peer_language' => 'en', 'peer_title' => 'Peer',
+	], 'Minimal source observation, no private fields' );
+	checkNativeWitness( $pair::source( 4, 'en', 'Other' ) === null &&
+		$pair::source( 4, 'de', 'Peer' ) === null, 'Wrong exact pair refused' );
+	FileTransclusionWitness::$public = false;
+	checkNativeWitness( $pair::source( 4, 'en', 'Peer' ) === null, 'Source dependency revoked' );
+	FileTransclusionWitness::$public = true;
+	$central = $db;
+	$local = new \MediaWiki\NativeWitnessDB();
+	$local->domain = 'dependentWiki';
+	$local->revision = 20;
+	$services->db = $local;
+	$services->central = $central;
+	WikiMap::$wiki = 'dependentWiki';
+	$wgLanguageCode = 'en';
+	$peer = new Title( 0, 'Peer' );
+	InterlanguageExtension::$mapping = [
+		'state' => 'native', 'central' => [ 'pageid' => 4, 'namespace' => 0, 'title' => 'Central' ],
+		'links' => [ [ 'lang' => 'fr', '*' => 'Central' ] ], 'centralTitle' => 'Central',
+	];
+	$match = static fn () => $pair::dependent( $source, $peer );
+	checkNativeWitness( $match() === [
+		'wiki' => 'dependentWiki', 'pageid' => 19, 'revision' => 20,
+		'namespace' => 0, 'title' => 'Peer', 'source' => $source,
+	], 'Independent target identity and exact pair' );
+	checkNativeWitness( $pair::dependent( $source, new Title( 0, 'Other' ) ) === null &&
+		$pair::dependent( $source + [ 'sources' => [] ], $peer ) === null,
+		'Wrong subject and private/extra fields refuse' );
+	$permissions->allowed = false;
+	checkNativeWitness( $match() === null, 'Target permission denied' );
+	$permissions->allowed = true;
+	$local->visibility = 1;
+	checkNativeWitness( $match() === null, 'Target hidden' );
+	$local->visibility = 0;
+	$central->revision = 8;
+	checkNativeWitness( $match() === null, 'Source revision changed' );
+	$central->revision = 7;
+	$central->links[] = 'de:Third';
+	checkNativeWitness( $match() === null, 'Third language refuses' );
+	$central->links = [ 'en:Peer' ];
+	$central->supplemental = true;
+	checkNativeWitness( $match() === null, 'Supplemental group refuses' );
+	$central->supplemental = false;
+	$savedMapping = InterlanguageExtension::$mapping;
+	InterlanguageExtension::$mapping = [ 'state' => 'ambiguous-native' ];
+	checkNativeWitness( $match() === null, 'Resolver ambiguity refuses' );
+	InterlanguageExtension::$mapping = $savedMapping;
+	$permissions->during = static function () use ( $local ) { $local->revision = 21; };
+	checkNativeWitness( $match() === null, 'Target revision changed around permission' );
+	$permissions->during = null;
+	$local->revision = 20;
+	checkNativeWitness( $match() !== null, 'Direct pair restored' );
+	echo "INTERLANGUAGE_DIRECT_PAIR_OBSERVATION=PASS\n";
 }
