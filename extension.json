@@ -14,7 +14,8 @@
 		"InterlanguageCentralExtensionPurgeJob": "InterlanguageCentralExtensionPurgeJob.php",
 		"InterlanguageNativeMappingWitness": "InterlanguageNativeMappingWitness.php",
 		"InterlanguageNativeWitnessStore": "InterlanguageNativeWitnessStore.php",
-		"InterlanguageDirectPairObservation": "InterlanguageDirectPairObservation.php"
+		"InterlanguageDirectPairObservation": "InterlanguageDirectPairObservation.php",
+		"InterlanguageAuthenticatedPairObservation": "InterlanguageAuthenticatedPairObservation.php"
 	},
 
 	"Hooks": {

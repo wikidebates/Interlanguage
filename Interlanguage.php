@@ -46,6 +46,7 @@ $wgAutoloadClasses['InterlanguageDependentLifecycle'] = __DIR__ . '/Interlanguag
 // Only the shared observation primitives, not the source-private register.
 $wgAutoloadClasses['InterlanguageNativeMappingWitness'] = __DIR__ . '/InterlanguageNativeMappingWitness.php';
 $wgAutoloadClasses['InterlanguageDirectPairObservation'] = __DIR__ . '/InterlanguageDirectPairObservation.php';
+$wgAutoloadClasses['InterlanguageAuthenticatedPairObservation'] = __DIR__ . '/InterlanguageAuthenticatedPairObservation.php';
 $wgAutoloadLocalClasses['ApiQueryLangLinks'] = dirname(__FILE__) . '/api/ApiQueryLangLinks.php';
 $wgAutoloadClasses['InterlanguageEffectiveLangLinks'] = __DIR__ . '/api/InterlanguageEffectiveLangLinks.php';
 $wgAutoloadClasses['InterlanguageCentralExtensionPurgeJob'] = __DIR__ . '/InterlanguageCentralExtensionPurgeJob.php';

@@ -273,6 +273,7 @@ namespace {
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeMappingWitness.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageNativeWitnessStore.php';
 	require_once dirname( __DIR__ ) . '/InterlanguageDirectPairObservation.php';
+	require_once dirname( __DIR__ ) . '/InterlanguageAuthenticatedPairObservation.php';
 	define( 'NS_MAIN', 0 );
 	class InterlanguageExtension {
 		public static array $mapping = [];
@@ -595,4 +596,93 @@ namespace {
 	$local->revision = 20;
 	checkNativeWitness( $match() !== null, 'Direct pair restored' );
 	echo "INTERLANGUAGE_DIRECT_PAIR_OBSERVATION=PASS\n";
+
+	// Authentication is tested with the existing isolated source/target
+	// runtimes. Native transport, shared fence and admission are separate.
+	$auth = InterlanguageAuthenticatedPairObservation::class;
+	$approvedPair = [
+		'source_wiki' => 'centralWiki', 'source_language' => 'fr', 'source_epoch' => str_repeat( 'a', 64 ),
+		'dependent_wiki' => 'dependentWiki', 'dependent_language' => 'en', 'dependent_epoch' => str_repeat( 'b', 64 ),
+	];
+	$key = random_bytes( 32 );
+	$otherKey = random_bytes( 32 );
+	$beSource = static function () use ( $services, $central ) {
+		global $wgLanguageCode, $wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
+		WikiMap::$wiki = 'centralWiki';
+		\MediaWiki\Registration\ExtensionRegistry::$central = true;
+		$wgLanguageCode = 'fr';
+		$wgInterlanguageExtensionDB = null;
+		$wgInterlanguageExtensionInterwiki = null;
+		$services->db = $central;
+	};
+	$beDependent = static function () use ( $services, $local ) {
+		global $wgLanguageCode, $wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
+		WikiMap::$wiki = 'dependentWiki';
+		\MediaWiki\Registration\ExtensionRegistry::$central = false;
+		$wgLanguageCode = 'en';
+		$wgInterlanguageExtensionDB = 'centralWiki';
+		$wgInterlanguageExtensionInterwiki = 'fr:';
+		$services->db = $local;
+	};
+	checkNativeWitness( $auth::challenge( $approvedPair, 4, 'Peer', 'short' ) === null,
+		'Wrong key length refused' );
+	$request = $auth::challenge( $approvedPair, 4, 'Peer', $key );
+	$another = $auth::challenge( $approvedPair, 4, 'Peer', $key );
+	checkNativeWitness( is_array( $request ) && is_array( $another ) &&
+		$request['nonce'] !== $another['nonce'], 'Independent random challenges' );
+	checkNativeWitness( $auth::answer( $request, $approvedPair, $key ) === null, 'Dependent cannot answer' );
+	$beSource();
+	checkNativeWitness( $auth::challenge( $approvedPair, 4, 'Peer', $key ) === null, 'Source cannot challenge' );
+	$observations = $services->observationRequests;
+	$rotatedPair = $approvedPair;
+	$rotatedPair['source_epoch'] = str_repeat( 'c', 64 );
+	$tampered = $request;
+	$tampered['source_pageid']++;
+	$expired = $request;
+	$expired['issued_at'] -= 30;
+	// Correct MAC on an expired challenge, so this is not just a MAC test.
+	$expired['mac'] = hash_hmac( 'sha256', "wikidebates:interlanguage:direct-pair:request:v1\0" .
+		json_encode( [ 1, array_values( $approvedPair ), 4, 'Peer', $expired['nonce'], $expired['issued_at'] ],
+			JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ), $key );
+	checkNativeWitness( $auth::answer( $request, $approvedPair, $otherKey ) === null &&
+		$auth::answer( $request, $rotatedPair, $key ) === null &&
+		$auth::answer( $tampered, $approvedPair, $key ) === null &&
+		$auth::answer( $expired, $approvedPair, $key ) === null &&
+		$auth::answer( $request + [ 'extra' => true ], $approvedPair, $key ) === null &&
+		$services->observationRequests === $observations, 'Bad authentication refuses before observing SQL' );
+	FileTransclusionWitness::$public = false;
+	checkNativeWitness( $auth::answer( $request, $approvedPair, $key ) === null, 'No signed source after historical revocation' );
+	FileTransclusionWitness::$public = true;
+	$permissions->allowed = false;
+	checkNativeWitness( $auth::answer( $request, $approvedPair, $key ) === null, 'No signed source after permission loss' );
+	$permissions->allowed = true;
+	$response = $auth::answer( $request, $approvedPair, $key );
+	checkNativeWitness( is_array( $response ) && $response['observation'] === $source,
+		'Source signs only minimal current native observation' );
+	$beDependent();
+	$pending = $another;
+	checkNativeWitness( $auth::consume( $pending, $response, $approvedPair, $key ) === null && $pending === null,
+		'Another challenge refuses response and is consumed' );
+	$badResponse = $response;
+	$badResponse['observation']['revision']++;
+	$pending = $request;
+	checkNativeWitness( $auth::consume( $pending, $badResponse, $approvedPair, $key ) === null &&
+		$pending === null, 'Tampered response refused and challenge consumed' );
+	$pending = $request;
+	checkNativeWitness( $auth::consume( $pending, $response, $rotatedPair, $key ) === null &&
+		$pending === null, 'Changed approved pair refused' );
+	$pending = $request;
+	checkNativeWitness( $auth::consume( $pending, $response + [ 'extra' => true ], $approvedPair, $key ) === null &&
+		$pending === null, 'Extra response fields refused' );
+	$pending = $request;
+	$verified = $auth::consume( $pending, $response, $approvedPair, $key );
+	checkNativeWitness( $verified === $source && $pending === null, 'Exact authenticated observation returned once' );
+	checkNativeWitness( $auth::consume( $pending, $response, $approvedPair, $key ) === null,
+		'Consumed challenge cannot be replayed' );
+	checkNativeWitness( $pair::dependent( $verified, $peer ) !== null, 'Target checks remain separate' );
+	$permissions->allowed = false;
+	checkNativeWitness( $pair::dependent( $verified, $peer ) === null, 'Authenticated receipt is not target authorization' );
+	$permissions->allowed = true;
+	echo "INTERLANGUAGE_AUTHENTICATED_PAIR_OBSERVATION=PASS\n";
 }
+
