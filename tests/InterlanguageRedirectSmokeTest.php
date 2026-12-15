@@ -326,5 +326,30 @@ namespace {
 	$state( 'unsupported-subject' );
 	$wgLanguageCode = 'en';
 
+	// Observation markers use MW's append/union contract. Exercise their
+	// exact generation without asserting that this is a complete witness.
+	$record = new \ReflectionMethod( \InterlanguageExtension::class, 'recordAutomaticOrigin' );
+	$output = new class {
+		public array $origin = [];
+		public function appendExtensionData( string $key, string $value ): void {
+			verifyRedirect( $key === \InterlanguageExtension::ORIGIN_DATA, 'Dedicated producer key' );
+			$this->origin[$value] = true;
+		}
+	};
+	$record->invoke( $inspector, $output, $subject, 'no-match', [] );
+	$firstOrigin = $output->origin;
+	$record->invoke( $inspector, $output, $subject, 'no-match', [] );
+	verifyRedirect( $output->origin === $firstOrigin && count( $firstOrigin ) === 1,
+		'Identical original observations deduplicate' );
+	$record->invoke( $inspector, $output, $subject, 'ambiguous-native', [] );
+	$record->invoke( $inspector, $output, new Title( 0, 'Another' ), 'no-match', [] );
+	$record->invoke( $inspector, $output, $subject, 'native', [ 'links' => [ 'fr:First' ] ] );
+	$record->invoke( $inspector, $output, $subject, 'native', [ 'links' => [ 'fr:Second' ] ] );
+	verifyRedirect( count( $output->origin ) === 5, 'Different states, subjects and payloads stay distinct' );
+	foreach ( array_keys( $output->origin ) as $marker ) {
+		verifyRedirect( preg_match( '/\Aautomatic:[a-z-]+:[0-9a-f]{64}\z/D', $marker ) === 1,
+			'Marker contains only state and digest, not raw title or remote link data' );
+	}
+
 	echo "Interlanguage redirect and automatic mapping inspection smoke tests: OK\n";
 }

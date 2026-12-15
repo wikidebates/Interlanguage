@@ -29,6 +29,13 @@ use MediaWiki\MediaWikiServices;
  */
 
 class InterlanguageExtension {
+	/**
+	 * Original producer observations, merged as a union by MW 1.43.
+	 * Not a visibility witness, cache seal, or complete dependency list.
+	 * Older outputs without this key must remain unclassified.
+	 */
+	public const ORIGIN_DATA = 'interlanguage-producer-origin-v1';
+
 	private const MAX_REDIRECT_DEPTH = 16;
 	private const MAX_REDIRECT_TITLES = 64;
 
@@ -118,6 +125,9 @@ class InterlanguageExtension {
 		$selection = $this->resolveAutomaticCandidate( $db, $foreignDB, $title, $wgLanguageCode );
 		$row = $selection['row'] ?? false;
 		$sameTitleFallback = $selection['state'] === 'same-title';
+		if ( !$row ) {
+			$this->recordAutomaticOrigin( $parserOutput, $title, $selection['state'], [] );
+		}
 		if ( $row ) {
 			$pageId = $row->page_id;
 			$a = $this->readLinksFromCentralDB( $foreignDB, $pageId );
@@ -127,6 +137,7 @@ class InterlanguageExtension {
 				// A different page in this edition may already be the translation.
 				$existing = $this->findLanguageTarget( $a, $wgLanguageCode );
 				if ( $existing !== null && !self::matchesLocalTitle( $existing, $title ) ) {
+					$this->recordAutomaticOrigin( $parserOutput, $title, 'same-title-conflict', [] );
 					return true;
 				}
 				if ( $existing === null ) {
@@ -147,6 +158,7 @@ class InterlanguageExtension {
 						$a = $this->readLinksFromCentralDB( $foreignDB, $pageId );
 						$existing = $this->findLanguageTarget( $a, $wgLanguageCode );
 						if ( $existing === null || !self::matchesLocalTitle( $existing, $title ) ) {
+							$this->recordAutomaticOrigin( $parserOutput, $title, 'same-title-race', [] );
 							return true;
 						}
 					} else {
@@ -161,6 +173,11 @@ class InterlanguageExtension {
 			);
 			$parserOutput->setPageProperty( 'wikirouge-langlinks', serialize( $wikirougeLanglinks ) );
 			$this->addPageLink( $parserOutput, $foreignTitle );
+			$this->recordAutomaticOrigin( $parserOutput, $title, $selection['state'], [
+				'central' => [ (int)$row->page_id, (int)$row->page_namespace, $row->page_title ],
+				'links' => $wikirougeLanglinks,
+				'centralTitle' => $foreignTitle,
+			] );
 
 //			$this->sortLinks( $a );
 //			$this->linksToWiki( $a );
@@ -168,6 +185,22 @@ class InterlanguageExtension {
 //			$parserOutput->setProperty( 'interlanguage_pages', @serialize( $ilp ) );
 		}
 		return true;
+	}
+
+	/**
+	 * Record only the outcome of this actual invocation. The digest binds
+	 * the observation to the title, configured languages and original UI
+	 * payload without duplicating remote titles in ParserOutput metadata.
+	 * It cannot attest absence, freshness, page identity or public access.
+	 * Multiple different invocations and magic are retained as a union.
+	 */
+	private function recordAutomaticOrigin( $output, Title $title, string $state, array $data ): void {
+		global $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
+		$hash = hash( 'sha256', serialize( [
+			$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
+			$title->getNamespace(), $title->getDBkey(), $state, $data,
+		] ) );
+		$output->appendExtensionData( self::ORIGIN_DATA, 'automatic:' . $state . ':' . $hash );
 	}
 
 	/**
@@ -503,6 +536,8 @@ class InterlanguageExtension {
 	 */
 	function interlanguage( Parser $parser, $param ) {
 		$output = $parser->getOutput();
+		// Record invocation before any DB/API lookup or fallback.
+		$output->appendExtensionData( self::ORIGIN_DATA, 'magic' );
 		$this->addPageLink( $output, $param );
 		$parser->getOutput()->addModules( [ 'ext.Interlanguage' ] );
 
