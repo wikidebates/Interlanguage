@@ -29,20 +29,6 @@ use MediaWiki\MediaWikiServices;
  */
 
 class InterlanguageExtension {
-	/**
-	 * Original producer observations, merged as a union by MW 1.43.
-	 * Not a visibility witness, cache seal, or complete dependency list.
-	 * Older outputs without this key must remain unclassified.
-	 */
-	public const ORIGIN_DATA = 'interlanguage-producer-origin-v1';
-
-	/**
-	 * Binds the exact automatic UI properties expected from the producer.
-	 * A separate key keeps v1-only historical observations unclassified.
-	 * Not a MAC, source-visibility witness or admission decision.
-	 */
-	public const ORIGIN_UI_DATA = 'interlanguage-automatic-ui-binding-v1';
-
 	private const MAX_REDIRECT_DEPTH = 16;
 	private const MAX_REDIRECT_TITLES = 64;
 
@@ -129,11 +115,41 @@ class InterlanguageExtension {
 
 		$foreignDB = $this->foreignDbw;
 		$db = MediaWikiServices::getInstance()->getConnectionProvider()->getReplicaDatabase();
-		$selection = $this->resolveAutomaticCandidate( $db, $foreignDB, $title, $wgLanguageCode );
-		$row = $selection['row'] ?? false;
-		$sameTitleFallback = $selection['state'] === 'same-title';
-		if ( !$row ) {
-			$this->recordAutomaticOrigin( $parserOutput, $title, $selection['state'], [] );
+		$targets = $this->getLocalRedirectTitles( $db, $title );
+		if ( $targets === null ) {
+			// A truncated alias search cannot establish an unambiguous mapping.
+			return true;
+		}
+		$candidates = self::findCentralCandidates( $foreignDB, $targets, $wgLanguageCode, true );
+		if ( $candidates === null || count( $candidates ) > 1 ) {
+			return true;
+		}
+		if ( !$candidates ) {
+			// A native claim always wins over a supplemental claim, even
+			// when the latter belongs to a different central page.
+			$candidates = self::findCentralCandidates( $foreignDB, $targets, $wgLanguageCode, false );
+			if ( $candidates === null || count( $candidates ) > 1 ) {
+				return true;
+			}
+		}
+		$row = reset( $candidates );
+		$sameTitleFallback = !$row;
+		if ( $row && (int)$row->page_is_redirect ) {
+			// A mapping attached to a central redirect is not proof that its
+			// destination has the same translation group.
+			return true;
+		}
+		if ( $sameTitleFallback ) {
+			$row = $foreignDB->selectRow(
+				'page',
+				'*',
+				[
+					'page_namespace' => $title->getNamespace(),
+					'page_title' => $title->getDBkey(),
+					'page_is_redirect' => 0,
+				],
+				__METHOD__
+			);
 		}
 		if ( $row ) {
 			$pageId = $row->page_id;
@@ -144,7 +160,6 @@ class InterlanguageExtension {
 				// A different page in this edition may already be the translation.
 				$existing = $this->findLanguageTarget( $a, $wgLanguageCode );
 				if ( $existing !== null && !self::matchesLocalTitle( $existing, $title ) ) {
-					$this->recordAutomaticOrigin( $parserOutput, $title, 'same-title-conflict', [] );
 					return true;
 				}
 				if ( $existing === null ) {
@@ -165,7 +180,6 @@ class InterlanguageExtension {
 						$a = $this->readLinksFromCentralDB( $foreignDB, $pageId );
 						$existing = $this->findLanguageTarget( $a, $wgLanguageCode );
 						if ( $existing === null || !self::matchesLocalTitle( $existing, $title ) ) {
-							$this->recordAutomaticOrigin( $parserOutput, $title, 'same-title-race', [] );
 							return true;
 						}
 					} else {
@@ -175,16 +189,28 @@ class InterlanguageExtension {
 			}
 			$parserOutput->addModules( [ 'ext.Interlanguage' ] );
 
-			[ $wikirougeLanglinks, $foreignTitle ] = $this->automaticLinkData(
-				$row, $a, $wgLanguageCode, substr( $wgInterlanguageExtensionInterwiki, 0, -1 )
-			);
+			$foreignLang = substr( $wgInterlanguageExtensionInterwiki, 0, -1 );
+			$foreignTitle = null;
+			$wikirougeLanglinks = [];
+			foreach ( $a as $value ) {
+				if ( $value['lang'] === $foreignLang ) {
+					$foreignTitle = $value['*'];
+				} elseif ( $value['lang'] === $wgLanguageCode ){
+					continue;
+				}
+				$wikirougeLanglinks[] = $value;
+			}
+			if ( !$foreignTitle ) {
+				$foreignNamespace = (int)$row->page_namespace;
+				$foreignTitle = $row->page_title;
+				if ( $foreignNamespace !== 0 ) {
+					$canonicalNamespaces = MediaWikiServices::getInstance()->getNamespaceInfo()->getCanonicalNamespaces();
+					$foreignTitle = $canonicalNamespaces[$foreignNamespace] . ":" . $foreignTitle;
+				}
+				$wikirougeLanglinks[] = [ 'lang' => $foreignLang, '*' => $foreignTitle ];
+			}
 			$parserOutput->setPageProperty( 'wikirouge-langlinks', serialize( $wikirougeLanglinks ) );
 			$this->addPageLink( $parserOutput, $foreignTitle );
-			$this->recordAutomaticOrigin( $parserOutput, $title, $selection['state'], [
-				'central' => [ (int)$row->page_id, (int)$row->page_namespace, $row->page_title ],
-				'links' => $wikirougeLanglinks,
-				'centralTitle' => $foreignTitle,
-			] );
 
 //			$this->sortLinks( $a );
 //			$this->linksToWiki( $a );
@@ -192,269 +218,6 @@ class InterlanguageExtension {
 //			$parserOutput->setProperty( 'interlanguage_pages', @serialize( $ilp ) );
 		}
 		return true;
-	}
-
-	/**
-	 * Record only the outcome of this actual invocation. The digest binds
-	 * the observation to the title, configured languages and original UI
-	 * payload without duplicating remote titles in ParserOutput metadata.
-	 * It cannot attest absence, freshness, page identity or public access.
-	 * Multiple different invocations and magic are retained as a union.
-	 */
-	private function recordAutomaticOrigin( $output, Title $title, string $state, array $data ): void {
-		global $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
-		$hash = hash( 'sha256', serialize( [
-			$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
-			$title->getNamespace(), $title->getDBkey(), $state, $data,
-		] ) );
-		$marker = 'automatic:' . $state . ':' . $hash;
-		$output->appendExtensionData( self::ORIGIN_DATA, $marker );
-
-		// Bind the EXPECTED properties from the actual producer inputs,
-		// not arbitrary values already present in the ParserOutput. If
-		// another producer contributes page links, inspection must refuse.
-		if ( $state === 'no-match' && $data === [] ) {
-			$links = $pages = null;
-		} elseif ( in_array( $state, [ 'native', 'supplemental', 'same-title' ], true ) &&
-			is_array( $data['links'] ?? null ) && is_string( $data['centralTitle'] ?? null ) &&
-			$data['links'] !== [] && $data['centralTitle'] !== '' ) {
-			$links = serialize( $data['links'] );
-			$pages = serialize( [ $data['centralTitle'] => true ] );
-		} else {
-			return;
-		}
-		$binding = self::automaticUiBinding( $title, $marker, $links, $pages );
-		if ( $binding !== null ) {
-			$output->appendExtensionData( self::ORIGIN_UI_DATA, $binding );
-		}
-	}
-
-	/**
-	 * Pure fingerprint of the original automatic UI payload and configured
-	 * subject context. Does not read DB, page_props tables, or permissions.
-	 * Do not substitute for the authenticated durable-file envelope.
-	 */
-	private static function automaticUiBinding(
-		Title $title, string $marker, ?string $links, ?string $pages
-	): ?string {
-		global $wgDBname, $wgDBprefix, $wgLanguageCode,
-			$wgInterlanguageExtensionDB, $wgInterlanguageExtensionInterwiki;
-		if ( !is_string( $wgDBname ) || $wgDBname === '' || !is_string( $wgDBprefix ) ||
-			!is_string( $wgLanguageCode ) || $wgLanguageCode === '' ||
-			!is_string( $wgInterlanguageExtensionDB ) || $wgInterlanguageExtensionDB === '' ||
-			!is_string( $wgInterlanguageExtensionInterwiki ) || $wgInterlanguageExtensionInterwiki === '' ||
-			$wgLanguageCode === rtrim( $wgInterlanguageExtensionInterwiki, ':' ) ||
-			( $links !== null && strlen( $links ) > 65536 ) ||
-			( $pages !== null && strlen( $pages ) > 65536 ) ) {
-			return null;
-		}
-		return hash( 'sha256', serialize( [
-			self::ORIGIN_UI_DATA, $wgDBname, $wgDBprefix, $wgInterlanguageExtensionDB,
-			$wgLanguageCode, $wgInterlanguageExtensionInterwiki,
-			$title->getNamespace(), $title->getDBkey(), $marker, $links, $pages,
-		] ) );
-	}
-
-	/**
-	 * Classify only an original automatic UI observation with matching
-	 * producer-bound properties. Missing/legacy/mixed/unknown observations,
-	 * native language links and inconsistent module/property data refuse.
-	 *
-	 * This is a prerequisite for a future split content/UI renderer, NOT
-	 * authorization to remove any cache veto or replay any HTML. It does
-	 * not establish absence of other body producers, current visibility,
-	 * source revisions, completeness of mappings, or a mutation fence.
-	 * There is intentionally no call from a production renderer yet.
-	 *
-	 * @internal
-	 */
-	public static function inspectOriginalAutomaticOutput( ParserOutput $output, Title $title ): ?string {
-		try {
-			if ( !$title->canExist() || $title->isExternal() || $title->getFragment() !== '' ||
-				$title->getNamespace() < 0 || $output->getLanguageLinks() !== [] ) {
-				return null;
-			}
-			$origin = $output->getExtensionData( self::ORIGIN_DATA );
-			$bindings = $output->getExtensionData( self::ORIGIN_UI_DATA );
-			if ( !is_array( $origin ) || count( $origin ) !== 1 || reset( $origin ) !== true ||
-				!is_array( $bindings ) || count( $bindings ) !== 1 || reset( $bindings ) !== true ) {
-				return null;
-			}
-			$marker = array_key_first( $origin );
-			$binding = array_key_first( $bindings );
-			if ( !is_string( $marker ) ||
-				!preg_match( '/\Aautomatic:(native|supplemental|same-title|no-match):[0-9a-f]{64}\z/D', $marker, $match ) ||
-				!is_string( $binding ) || !preg_match( '/\A[0-9a-f]{64}\z/D', $binding ) ) {
-				return null;
-			}
-			$state = $match[1];
-			$properties = $output->getPageProperties();
-			$hasModule = in_array( 'ext.Interlanguage', $output->getModules(), true );
-			$links = $pages = null;
-			if ( $state === 'no-match' ) {
-				if ( $hasModule || array_key_exists( 'wikirouge-langlinks', $properties ) ||
-					array_key_exists( 'interlanguage_pages', $properties ) ) {
-					return null;
-				}
-			} else {
-				$links = $properties['wikirouge-langlinks'] ?? null;
-				$pages = $properties['interlanguage_pages'] ?? null;
-				if ( !$hasModule || !is_string( $links ) || $links === '' ||
-					!is_string( $pages ) || $pages === '' ) {
-					return null;
-				}
-			}
-			$expected = self::automaticUiBinding( $title, $marker, $links, $pages );
-			return $expected !== null && hash_equals( $expected, $binding ) ? $state : null;
-		} catch ( \Throwable $error ) {
-			return null;
-		}
-	}
-
-	/**
-	 * Shared candidate selection for the existing producer and the read-only
-	 * inspection. Keep native precedence, bounded aliases and same-title
-	 * fallback exactly as in the original producer. No mutation here.
-	 *
-	 * @return array{state:string,row?:object}
-	 */
-	private function resolveAutomaticCandidate( $localDb, $centralDb, Title $title, string $language ): array {
-		$targets = $this->getLocalRedirectTitles( $localDb, $title );
-		if ( $targets === null ) {
-			return [ 'state' => 'incomplete-aliases' ];
-		}
-		$state = 'native';
-		$candidates = self::findCentralCandidates( $centralDb, $targets, $language, true );
-		if ( $candidates === null || count( $candidates ) > 1 ) {
-			return [ 'state' => $candidates === null ? 'incomplete-native' : 'ambiguous-native' ];
-		}
-		if ( !$candidates ) {
-			$state = 'supplemental';
-			$candidates = self::findCentralCandidates( $centralDb, $targets, $language, false );
-			if ( $candidates === null || count( $candidates ) > 1 ) {
-				return [ 'state' => $candidates === null ? 'incomplete-supplemental' : 'ambiguous-supplemental' ];
-			}
-		}
-		$row = reset( $candidates );
-		if ( $row && (int)$row->page_is_redirect ) {
-			return [ 'state' => 'central-redirect' ];
-		}
-		if ( !$row ) {
-			$state = 'same-title';
-			$row = $centralDb->selectRow(
-				'page',
-				'*',
-				[
-					'page_namespace' => $title->getNamespace(),
-					'page_title' => $title->getDBkey(),
-					'page_is_redirect' => 0,
-				],
-				__METHOD__
-			);
-		}
-		return $row ? [ 'state' => $state, 'row' => $row ] : [ 'state' => 'no-match' ];
-	}
-
-	/**
-	 * Build the same automatic UI link data as the legacy ParserOutput
-	 * producer. This does not read page_props or execute parser magic.
-	 *
-	 * @return array{0:array,1:string}
-	 */
-	private function automaticLinkData( object $row, array $a, string $language, string $centralLanguage ): array {
-		$foreignLang = $centralLanguage;
-		$foreignTitle = null;
-		$wikirougeLanglinks = [];
-		foreach ( $a as $value ) {
-			if ( $value['lang'] === $foreignLang ) {
-				$foreignTitle = $value['*'];
-			} elseif ( $value['lang'] === $language ) {
-				continue;
-			}
-			$wikirougeLanglinks[] = $value;
-		}
-		if ( !$foreignTitle ) {
-			$foreignNamespace = (int)$row->page_namespace;
-			$foreignTitle = $row->page_title;
-			if ( $foreignNamespace !== 0 ) {
-				$canonicalNamespaces = MediaWikiServices::getInstance()->getNamespaceInfo()->getCanonicalNamespaces();
-				$foreignTitle = $canonicalNamespaces[$foreignNamespace] . ":" . $foreignTitle;
-			}
-			$wikirougeLanglinks[] = [ 'lang' => $foreignLang, '*' => $foreignTitle ];
-		}
-		return [ $wikirougeLanglinks, $foreignTitle ];
-	}
-
-	/**
-	 * Experimental internal read-only resolution for a future dynamic
-	 * language UI. Callers must provide the configured local and central
-	 * primary DB handles, not a replica or another wiki. Never creates a
-	 * supplemental row, queues a purge, or reads cached page properties.
-	 *
-	 * This is an observation of mapping data, NOT public authorization,
-	 * an immutable source witness, a consistent cross-wiki snapshot or
-	 * proof of absence. Do not expose it as an API or serve these titles
-	 * from a durable cache without independent visibility/identity checks
-	 * and a reviewed mutation/read fence. The existing producer and cache
-	 * admission policy do not call this inspection.
-	 *
-	 * @internal
-	 * @return array{state:string,central?:array,links?:array,centralTitle?:string}
-	 */
-	public function inspectAutomaticMapping( $localDb, $centralDb, Title $title ): array {
-		global $wgInterlanguageExtensionDB, $wgLanguageCode, $wgInterlanguageExtensionInterwiki;
-
-		$centralLanguage = rtrim( (string)$wgInterlanguageExtensionInterwiki, ':' );
-		if ( !$wgInterlanguageExtensionDB || $centralLanguage === '' ||
-			$wgLanguageCode === $centralLanguage || !$title->canExist() ||
-			$title->isExternal() || $title->getFragment() !== '' ) {
-			return [ 'state' => 'unsupported-subject' ];
-		}
-		try {
-			$local = $localDb->selectRow( 'page', [ 'page_id', 'page_is_redirect' ], [
-				'page_namespace' => $title->getNamespace(),
-				'page_title' => $title->getDBkey(),
-			], __METHOD__ );
-			if ( !$local || (int)$local->page_is_redirect ) {
-				return [ 'state' => 'unsupported-subject' ];
-			}
-			$selection = $this->resolveAutomaticCandidate( $localDb, $centralDb, $title, $wgLanguageCode );
-			$row = $selection['row'] ?? null;
-			if ( $row === null ) {
-				return [ 'state' => $selection['state'] ];
-			}
-			$links = $this->readLinksFromCentralDB( $centralDb, $row->page_id );
-			$existing = $this->findLanguageTarget( $links, $wgLanguageCode );
-			// A mapping can change between the reverse lookup and the group
-			// read. Detect an observed contradiction without retrying or
-			// treating an otherwise matching observation as a snapshot.
-			if ( $selection['state'] !== 'same-title' && $existing !== $row->target ) {
-				return [ 'state' => 'changed-selection' ];
-			}
-			if ( $selection['state'] === 'same-title' ) {
-				if ( $existing === null ) {
-					return [ 'state' => 'same-title-unregistered' ];
-				}
-				if ( !self::matchesLocalTitle( $existing, $title ) ) {
-					return [ 'state' => 'same-title-conflict' ];
-				}
-			}
-			[ $uiLinks, $centralTitle ] = $this->automaticLinkData(
-				$row, $links, $wgLanguageCode, $centralLanguage
-			);
-			return [
-				'state' => $selection['state'],
-				'central' => [
-					'pageid' => (int)$row->page_id,
-					'namespace' => (int)$row->page_namespace,
-					'title' => $row->page_title,
-				],
-				'links' => $uiLinks,
-				'centralTitle' => $centralTitle,
-			];
-		} catch ( \Wikimedia\Rdbms\DBError $error ) {
-			return [ 'state' => 'unavailable' ];
-		}
 	}
 
 	/**
@@ -644,8 +407,6 @@ class InterlanguageExtension {
 	 */
 	function interlanguage( Parser $parser, $param ) {
 		$output = $parser->getOutput();
-		// Record invocation before any DB/API lookup or fallback.
-		$output->appendExtensionData( self::ORIGIN_DATA, 'magic' );
 		$this->addPageLink( $output, $param );
 		$parser->getOutput()->addModules( [ 'ext.Interlanguage' ] );
 

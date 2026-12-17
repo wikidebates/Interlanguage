@@ -124,23 +124,6 @@ namespace {
 		}
 	}
 
-	// Model the native ParserOutput append/union interface used by the
-	// production hook, instead of an untyped placeholder.
-	class OriginTestOutput {
-		public array $origin = [];
-		public array $bindings = [];
-
-		public function appendExtensionData( string $key, string $value ): void {
-			if ( $key === \InterlanguageExtension::ORIGIN_DATA ) {
-				$this->origin[$value] = true;
-			} elseif ( $key === \InterlanguageExtension::ORIGIN_UI_DATA ) {
-				$this->bindings[$value] = true;
-			} else {
-				throw new \RuntimeException( 'Unexpected extension data key' );
-			}
-		}
-	}
-
 	define( 'NS_MAIN', 0 );
 	require_once dirname( __DIR__ ) . '/InterlanguageExtension.php';
 
@@ -150,8 +133,6 @@ namespace {
 		}
 	}
 
-	$wgDBname = 'dependentWiki';
-	$wgDBprefix = '';
 	$wgInterlanguageExtensionDB = 'centralWiki';
 	$wgLanguageCode = 'fr';
 	$wgInterlanguageExtensionInterwiki = 'en:';
@@ -160,14 +141,7 @@ namespace {
 	// First parse (primary), then read (replica).
 	$extension = new \InterlanguageExtension();
 	$title = Title::newFromText( 'Sample page' );
-	$output = new OriginTestOutput();
-	$extension->onContentAlterParserOutput( null, $title, $output );
-	assertInterlanguageDatabase(
-		count( $output->origin ) === 1 && count( $output->bindings ) === 1 &&
-			preg_match( '/\A[0-9a-f]{64}\z/D', array_key_first( $output->bindings ) ) === 1 &&
-			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
-		'The actual automatic producer records its observed absence'
-	);
+	$extension->onContentAlterParserOutput( null, $title, new \stdClass() );
 	assertInterlanguageDatabase(
 		$provider->primaryRequests === 1,
 		'Parsing must acquire a primary database connection'
@@ -187,14 +161,7 @@ namespace {
 	$extension = new \InterlanguageExtension();
 	$extension->getLinksFromDB( 'Sample page' );
 	$primaryBefore = $provider->primaryRequests;
-	$output = new OriginTestOutput();
-	$extension->onContentAlterParserOutput( null, $title, $output );
-	assertInterlanguageDatabase(
-		count( $output->origin ) === 1 && count( $output->bindings ) === 1 &&
-			preg_match( '/\A[0-9a-f]{64}\z/D', array_key_first( $output->bindings ) ) === 1 &&
-			preg_match( '/\Aautomatic:no-match:[0-9a-f]{64}\z/D', array_key_first( $output->origin ) ) === 1,
-		'The actual automatic producer records its observed absence'
-	);
+	$extension->onContentAlterParserOutput( null, $title, new \stdClass() );
 	assertInterlanguageDatabase(
 		$provider->primaryRequests === $primaryBefore + 1,
 		'Parsing after a read must not reuse the replica for writes'
