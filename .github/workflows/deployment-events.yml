@@ -28,7 +28,7 @@
 				{
 					"name": "Create a Farm-only notification token",
 					"id": "farm",
-					"uses": "actions/create-github-app-token@v3.4.0",
+					"uses": "actions/create-github-app-token@v3.5.0",
 					"with": {
 						"client-id": "${{ vars.DEPLOYMENT_APP_CLIENT_ID }}",
 						"private-key": "${{ secrets.DEPLOYMENT_APP_PRIVATE_KEY }}",
